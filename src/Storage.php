@@ -244,9 +244,9 @@ class Storage extends Component
             $fileInfo = $this->getInspector()->inspect($tempPath);
             $fileInfo->originalName = $originalName;
 
-            // 第四步：恶意软件扫描
+            // 第四步：恶意软件扫描（传完整原始文件名，供扩展名/双扩展名检测）
             if (!$skipMalwareScan) {
-                $scanResult = $this->getScanner()->scan($tempPath, $fileInfo->extension);
+                $scanResult = $this->getScanner()->scan($tempPath, $originalName);
                 if ($scanResult['detected']) {
                     $this->cleanupTempIfNeeded($tempPath, $sourceType);
                     throw new MalwareDetectedException($scanResult['reason']);
