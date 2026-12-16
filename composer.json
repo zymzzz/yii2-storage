@@ -1,5 +1,5 @@
 {
-    "name": "zhangzhangzui/yii2-storage",
+    "name": "zymzzz/yii2-storage",
     "description": "Yii2 unified file storage component - supports Local, Aliyun OSS, Tencent COS, Huawei OBS, Volcano TOS, Qiniu, FTP drivers",
     "type": "yii2-extension",
     "license": "BSD-3-Clause",
