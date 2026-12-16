@@ -256,13 +256,14 @@ class Storage extends Component
             }
 
             // 第六步：构建 PreparedFile 对象
-            $prepared = new PreparedFile();
-            $prepared->tempPath = $tempPath;
-            $prepared->fileInfo = $fileInfo;
-            $prepared->source = $sourceType;
-            $prepared->setStoragePath($storagePath);
-            $prepared->setDriver($this->driver($driverName));
-            $prepared->setRetryCount($this->retryCount);
+            $prepared = new PreparedFile(
+                $tempPath,
+                $fileInfo,
+                $sourceType,
+                $this->driver($driverName),
+                $driverName,
+                $storagePath
+            );
 
             return $prepared;
         } catch (MalwareDetectedException $e) {
