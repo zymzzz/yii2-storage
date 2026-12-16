@@ -57,7 +57,7 @@ class PreparedFile
         }
 
         try {
-            $this->uploadedUrl = $this->driver->putFile($this->tempPath, $this->remotePath);
+            $this->uploadedUrl = $this->driver->put($this->tempPath, $this->remotePath);
             $this->isCommitted = true;
             return $this->fileInfo;
         } finally {
