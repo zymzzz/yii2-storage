@@ -245,12 +245,9 @@ class Storage extends Component
             $fileInfo->originalName = $originalName;
 
             // 第四步：恶意软件扫描（传完整原始文件名，供扩展名/双扩展名检测）
+            // scan() 检测到恶意内容时直接抛出 MalwareDetectedException，无需检查返回值
             if (!$skipMalwareScan) {
-                $scanResult = $this->getScanner()->scan($tempPath, $originalName);
-                if ($scanResult['detected']) {
-                    $this->cleanupTempIfNeeded($tempPath, $sourceType);
-                    throw new MalwareDetectedException($scanResult['reason']);
-                }
+                $this->getScanner()->scan($tempPath, $originalName);
             }
 
             // 第五步：如果未提供存储路径，则自动生成
