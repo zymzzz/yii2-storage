@@ -396,7 +396,7 @@ class QiniuDriver extends AbstractDriver
         $entries = [];
         foreach ($data['items'] as $item) {
             $entries[] = [
-                'path'  => $this->stripPrefix($item['key'] ?? ''),
+                'path'  => $item['key'] ?? '',
                 'size'  => (int)($item['fsize'] ?? 0),
                 'isDir' => false,
             ];
@@ -440,20 +440,4 @@ class QiniuDriver extends AbstractDriver
         ];
     }
 
-    /**
-     * 从键名中去除路径前缀。
-     *
-     * @param string $key 对象键名
-     * @return string 去除前缀后的键名
-     */
-    private function stripPrefix(string $key): string
-    {
-        if ($this->pathPrefix !== '') {
-            $prefix = rtrim($this->pathPrefix, '/') . '/';
-            if (str_starts_with($key, $prefix)) {
-                return substr($key, strlen($prefix));
-            }
-        }
-        return $key;
-    }
 }

@@ -37,7 +37,6 @@ use zhangzhangzui\yii2storage\security\MalwareScanner;
  *             'region'     => 'ap-beijing',
  *             'bucketName' => 'my-bucket-1250000000',
  *             'domain'     => 'https://cdn.example.com',
- *             'pathPrefix' => 'uploads',
  *         ],
  *         'local' => [
  *             'class' => 'zhangzhangzui\yii2storage\drivers\LocalDriver',
@@ -82,6 +81,9 @@ class Storage extends Component
 
     /** @var int|null 临时文件大小上限覆盖值（支持链式调用） */
     private ?int $_tempMaxSize = null;
+
+    /** @var string|null 临时路径前缀覆盖值（支持链式调用） */
+    private ?string $_tempPrefix = null;
 
     /**
      * {@inheritdoc}
@@ -201,10 +203,12 @@ class Storage extends Component
         $driverName = $options['driver'] ?? $this->default;
         $storagePath = $options['storagePath'] ?? null;
         $maxSize = $this->_tempMaxSize ?? $options['maxSize'] ?? $this->maxSize;
+        $prefix = $this->_tempPrefix ?? $options['prefix'] ?? '';
         $skipMalwareScan = $options['skipMalwareScan'] ?? false;
 
-        // 重置临时文件大小上限
+        // 重置链式调用状态
         $this->_tempMaxSize = null;
+        $this->_tempPrefix = null;
 
         $tempPath = '';
         $sourceType = '';
@@ -244,15 +248,21 @@ class Storage extends Component
             $fileInfo = $this->getInspector()->inspect($tempPath);
             $fileInfo->originalName = $originalName;
 
+            // 修正扩展名：inspect() 对临时文件路径取扩展名会为空（如 /tmp/phpXXXXXX），
+            // 这里从原始文件名中补全
+            if ($fileInfo->extension === '' && $originalName !== '') {
+                $fileInfo->extension = strtolower(pathinfo($originalName, PATHINFO_EXTENSION));
+            }
+
             // 第四步：恶意软件扫描（传完整原始文件名，供扩展名/双扩展名检测）
             // scan() 检测到恶意内容时直接抛出 MalwareDetectedException，无需检查返回值
             if (!$skipMalwareScan) {
                 $this->getScanner()->scan($tempPath, $originalName);
             }
 
-            // 第五步：如果未提供存储路径，则自动生成
+            // 第五步：如果未提供存储路径，则自动生成（含业务前缀）
             if ($storagePath === null) {
-                $storagePath = $this->generateStoragePath($fileInfo);
+                $storagePath = $this->generateStoragePath($fileInfo, $prefix);
             }
 
             // 第六步：构建 PreparedFile 对象
@@ -330,19 +340,19 @@ class Storage extends Component
     }
 
     /**
-     * 检查指定哈希值的文件是否已存在于存储中。
-     * @param string $hash 文件的 SHA256 哈希值
+     * 检查指定存储路径的文件是否已存在于驱动中。
+     *
+     * @param string $storagePath 文件的存储路径（upload 返回的 storagePath）
      * @param string|null $driver 驱动名称
      * @return bool
+     *
+     * 用法：
+     *   $result = Yii::$app->storage->upload($file, 'cos', ['prefix' => 'avatar']);
+     *   $exists = Yii::$app->storage->exists($result->storagePath, 'cos');
      */
-    public function exists(string $hash, ?string $driver = null): bool
+    public function exists(string $storagePath, ?string $driver = null): bool
     {
-        $driverInstance = $this->driver($driver);
-
-        // 尝试使用哈希值作为存储路径（基于哈希键）
-        $hashKey = $this->generateHashKey($hash);
-
-        return $driverInstance->exists($hashKey);
+        return $this->driver($driver)->exists($storagePath);
     }
 
     /**
@@ -460,6 +470,24 @@ class Storage extends Component
     public function maxSize(int $bytes): self
     {
         $this->_tempMaxSize = $bytes;
+        return $this;
+    }
+
+    /**
+     * 临时设置下一次 prepare/upload 调用的业务路径前缀。
+     * 返回 $this 以支持链式调用。
+     *
+     * 用法：
+     *   $storage->prefix('avatar')->upload($source);        // → avatar/2026-12/xxx.jpg
+     *   $storage->prefix('business/license')->upload($src);  // → business/license/2026-12/xxx.jpg
+     *   $storage->upload($source, null, ['prefix' => 'logo']); // 也可通过 options 传入
+     *
+     * @param string $prefix 业务前缀（如 avatar、logo、business/license）
+     * @return self
+     */
+    public function prefix(string $prefix): self
+    {
+        $this->_tempPrefix = $prefix;
         return $this;
     }
 
@@ -582,23 +610,23 @@ class Storage extends Component
      * @param FileInfo $fileInfo 文件信息对象
      * @return string 生成的存储路径
      */
-    private function generateStoragePath(FileInfo $fileInfo): string
+    private function generateStoragePath(FileInfo $fileInfo, string $prefix = ''): string
     {
         $date = date('Y-m');
         $hashPrefix = substr($fileInfo->sha256, 0, 8);
         $extension = $fileInfo->extension !== '' ? '.' . $fileInfo->extension : '';
 
-        // 使用原始文件名或生成一个
-        $name = pathinfo($fileInfo->originalName, PATHINFO_FILENAME);
-        if ($name === '' || $name === '.') {
-            $name = uniqid('file_', true);
+        // 使用 SHA256 前16位 + 随机串生成文件名，不暴露原始文件名
+        $name = substr($fileInfo->sha256, 0, 16) . '_' . bin2hex(random_bytes(4));
+
+        $path = "{$date}/{$hashPrefix}/{$name}{$extension}";
+
+        // 拼接业务前缀（如 avatar → avatar/2026-12/...）
+        if ($prefix !== '') {
+            $path = rtrim($prefix, '/') . '/' . $path;
         }
 
-        // 清理文件名中的非法字符
-        $name = preg_replace('/[^a-zA-Z0-9_\-\x{4e00}-\x{9fa5}]/u', '_', $name);
-        $name = substr($name, 0, 100); // 限制文件名长度
-
-        return "{$date}/{$hashPrefix}/{$name}{$extension}";
+        return $path;
     }
 
     /**

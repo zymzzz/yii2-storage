@@ -384,7 +384,7 @@ class TosDriver extends AbstractDriver
             foreach ($xml->Contents as $item) {
                 $key = (string)$item->Key;
                 $entries[] = [
-                    'path' => $this->stripPrefix($key),
+                    'path' => $key,
                     'size' => (int)$item->Size,
                     'isDir' => false,
                 ];
@@ -395,7 +395,7 @@ class TosDriver extends AbstractDriver
             foreach ($xml->CommonPrefixes as $item) {
                 $p = (string)$item->Prefix;
                 $entries[] = [
-                    'path' => $this->stripPrefix(rtrim($p, '/')),
+                    'path' => rtrim($p, '/'),
                     'size' => 0,
                     'isDir' => true,
                 ];
@@ -439,20 +439,4 @@ class TosDriver extends AbstractDriver
         ];
     }
 
-    /**
-     * 从键名中去除路径前缀。
-     *
-     * @param string $key 对象键名
-     * @return string 去除前缀后的键名
-     */
-    private function stripPrefix(string $key): string
-    {
-        if ($this->pathPrefix !== '') {
-            $prefix = rtrim($this->pathPrefix, '/') . '/';
-            if (str_starts_with($key, $prefix)) {
-                return substr($key, strlen($prefix));
-            }
-        }
-        return $key;
-    }
 }

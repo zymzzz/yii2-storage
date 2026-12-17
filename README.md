@@ -10,6 +10,7 @@ Yii2.0 框架的统一文件上传存储组件，支持多种存储驱动，提�
 - 多来源上传：Web 表单上传、URL 远程抓取、Base64 解码、本地文件路径
 - 两阶段上传 API：`prepare()` 验证 + `commit()` 提交，支持故障转移
 - SHA256 文件去重：单次哈希计算，已存在文件直接复用，避免重复上传
+- 业务路径前缀：调用时按场景指定 prefix（如 `avatar`、`business/license`），不同功能存不同目录
 - 安全扫描：空字节注入、双扩展名攻击、PHP 代码注入、GIFAR 攻击、魔数不匹配检测
 - 文件元数据提取：MIME 双重验证、图片尺寸/EXIF、视频时长/分辨率（通过 ffprobe）
 - 目录穿越防护 + 7 个细分异常类，错误定位精准
@@ -75,14 +76,14 @@ composer require zhangzhangzui/yii2-storage
 'components' => [
     'storage' => [
         'class'    => 'zhangzhangzui\yii2storage\Storage',
-        'default'  => 'local',       // 默认驱动名称
-        'hashSalt' => 'your-secret-salt', // 哈希盐值（文件去重用）
-        'maxSize'  => 52428800,      // 最大文件大小 50MB，0 表示不限制
-        'retryCount' => 3,          // 上传重试次数
+        'default'  => 'local',              // 默认驱动名称
+        'hashSalt' => 'your-secret-salt',   // 哈希盐值（文件去重用，多项目隔离）
+        'maxSize'  => 52428800,             // 最大文件大小 50MB，0 表示不限制
+        'retryCount' => 3,                 // 上传重试次数
         'drivers'  => [
             'local' => [
                 'class'  => 'zhangzhangzui\yii2storage\drivers\LocalDriver',
-                'path'   => '@webroot/uploads',  // 本地存储路径
+                'basePath' => '@webroot/uploads',  // 本地存储路径
                 'domain' => 'https://example.com/uploads', // 访问域名
             ],
             'cos' => [
@@ -92,7 +93,6 @@ composer require zhangzhangzui/yii2-storage
                 'region'     => 'ap-beijing',
                 'bucketName' => 'my-bucket-1250000000',
                 'domain'     => 'https://cdn.example.com',
-                'pathPrefix' => 'uploads',
             ],
             'oss' => [
                 'class'      => 'zhangzhangzui\yii2storage\drivers\OssDriver',
@@ -101,7 +101,6 @@ composer require zhangzhangzui/yii2-storage
                 'region'     => 'oss-cn-hangzhou',
                 'bucketName' => 'my-oss-bucket',
                 'domain'     => 'https://cdn-oss.example.com',
-                'pathPrefix' => 'uploads',
             ],
         ],
     ],
@@ -120,9 +119,11 @@ use yii\web\UploadedFile;
 $file = UploadedFile::getInstanceByName('avatar');
 $result = Yii::$app->storage->upload($file);
 
-echo $result->sha256;      // 文件哈希
-echo $result->mimeType;    // MIME 类型
-echo $result->size;        // 文件大小（字节）
+echo $result->sha256;        // 文件哈希
+echo $result->mimeType;      // MIME 类型
+echo $result->size;          // 文件大小（字节）
+echo $result->storagePath;   // 存储路径
+echo $result->url;           // 完整访问 URL
 ```
 
 **2. 指定驱动上传**
@@ -179,42 +180,65 @@ $result = $prepared->commit();
 $result = Yii::$app->storage->maxSize(10485760)->upload($file); // 10MB
 ```
 
-**7. 文件操作**
+**7. 按业务场景指定路径前缀**
+
+```php
+// 链式调用
+$result = Yii::$app->storage->prefix('avatar')->upload($file);
+// → avatar/2026-12/a1b2c3d4_xxxx.jpg
+
+$result = Yii::$app->storage->prefix('business/license')->upload($file);
+// → business/license/2026-12/a1b2c3d4_xxxx.jpg
+
+// 也可通过 options 传入
+$result = Yii::$app->storage->upload($file, null, ['prefix' => 'logo']);
+// → logo/2026-12/a1b2c3d4_xxxx.jpg
+
+// 链式组合
+$result = Yii::$app->storage->prefix('avatar')->maxSize(5242880)->upload($file);
+
+// 不传 prefix 时直接从日期目录开始
+$result = Yii::$app->storage->upload($file);
+// → 2026-12/a1b2c3d4_xxxx.jpg
+```
+
+> 注意：如果手动指定了 `storagePath`，prefix 会被忽略（因为你自己控制完整路径）。
+
+**8. 文件操作**
 
 ```php
 $storage = Yii::$app->storage;
 
-// 检查文件是否存在
-$exists = $storage->exists($sha256Hash, 'cos');
+// 检查文件是否存在（传入 upload 返回的 storagePath）
+$exists = $storage->exists($result->storagePath, 'cos');
 
 // 复制文件
-$storage->copy('2026-12/abc12345/photo.jpg', '2026-12/abc12345/photo_copy.jpg', 'cos');
+$storage->copy('avatar/2026-12/abc12345/photo.jpg', 'avatar/2026-12/abc12345/photo_copy.jpg', 'cos');
 
 // 删除文件
-$storage->delete('2026-12/abc12345/photo.jpg', 'cos');
+$storage->delete('avatar/2026-12/abc12345/photo.jpg', 'cos');
 
-// 获取公开 URL
-$url = $storage->getUrl('2026-12/abc12345/photo.jpg', 'cos');
+// 获取公开 URL（配置了 domain 则返回 domain 拼接的链接）
+$url = $storage->getUrl('avatar/2026-12/abc12345/photo.jpg', 'cos');
 
-// 获取限时签名 URL（私有桶用）
-$signedUrl = $storage->getSignedUrl('2026-12/abc12345/photo.jpg', 3600, 'cos');
+// 获取限时签名 URL（私有桶使用，过期后自动失效）
+$signedUrl = $storage->getSignedUrl('avatar/2026-12/abc12345/photo.jpg', 3600, 'cos');
 ```
 
-**8. 跨驱动迁移**
+**9. 跨驱动迁移**
 
 ```php
 // 将 COS 上的文件批量迁移到 OSS
 $result = Yii::$app->storage->transfer('cos', 'oss', [
-    '2026-12/abc12345/photo1.jpg',
-    '2026-12/abc12345/photo2.jpg',
-    '2026-12/abc12345/photo3.jpg',
+    'avatar/2026-12/abc12345/photo1.jpg',
+    'avatar/2026-12/abc12345/photo2.jpg',
 ]);
 
 // $result['success'] => 成功迁移的路径列表
 // $result['failed']  => 失败的路径及原因
 ```
 
-**9. 自定义文件检查器**
+**10. 自定义文件检查器**
 
 ```php
 use zhangzhangzui\yii2storage\interfaces\FileInspectorInterface;
@@ -242,14 +266,26 @@ Yii::$app->storage->setInspector(new MyInspector());
 | `secretKey` | string | 云服务访问密钥 |
 | `region` | string | 区域标识符 |
 | `bucketName` | string | 存储桶名称 |
-| `domain` | string | CDN 或公开访问域名 |
-| `pathPrefix` | string | 存储路径前缀 |
+| `domain` | string | CDN 或公开访问域名（配了则 getUrl 返回此域名拼接的链接） |
 
 `LocalDriver` 额外参数：
 
 | 参数 | 类型 | 说明 |
 |------|------|------|
-| `path` | string | 本地存储根目录（支持 Yii2 别名如 `@webroot`） |
+| `basePath` | string | 本地存储根目录（支持 Yii2 别名如 `@webroot`） |
+| `dirMode` | int | 目录创建权限模式（默认 0755） |
+| `fileMode` | int | 文件创建权限模式（默认 0644） |
+
+#### 存储路径格式
+
+自动生成的存储路径格式：`{prefix}/{YYYY-MM}/{SHA256前8位}/{文件名}.{扩展名}`
+
+| 场景 | prefix | 示例路径 |
+|------|--------|----------|
+| 头像上传 | `avatar` | `avatar/2026-12/a1b2c3d4/photo.jpg` |
+| 公司 Logo | `logo` | `logo/2026-12/a1b2c3d4/logo.png` |
+| 营业执照 | `business/license` | `business/license/2026-12/a1b2c3d4/cert.jpg` |
+| 不指定前缀 | _(空)_ | `2026-12/a1b2c3d4/photo.jpg` |
 
 #### 安全机制
 
@@ -265,12 +301,6 @@ Yii::$app->storage->setInspector(new MyInspector());
 
 检测到恶意内容时抛出 `MalwareDetectedException`，文件不会被上传。
 
-#### 存储路径格式
-
-自动生成的存储路径格式：`{YYYY-MM}/{SHA256前8位}/{文件名}.{扩展名}`
-
-示例：`2026-12/a1b2c3d4/photo.jpg`
-
 #### 故障转移
 
 调用 `upload()` 时，如果主驱动上传失败（所有重试耗尽），组件会自动切换到配置列表中的下一个可用驱动继续尝试，直到成功或所有驱动均失败。
@@ -278,3 +308,10 @@ Yii::$app->storage->setInspector(new MyInspector());
 ```
 主驱动(cos) 失败 → 备用驱动(oss) → 备用驱动(local) → 全部失败则抛出异常
 ```
+
+#### 参与贡献
+
+1. Fork 本仓库
+2. 新建 Feat_xxx 分支
+3. 提交代码
+4. 新建 Pull Request

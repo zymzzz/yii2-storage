@@ -27,6 +27,14 @@ class FileInfo extends BaseObject
     /** @var string 文件魔数（magic bytes） */
     public string $magicBytes = '';
 
+    // 上传后回填字段
+    /** @var string 存储时生成的文件名（不含路径前缀） */
+    public string $fileName = '';
+    /** @var string 完整可访问 URL（domain + 存储路径） */
+    public string $url = '';
+    /** @var string 存储路径（相对于存储桶根目录） */
+    public string $storagePath = '';
+
     // 图片相关属性
     /** @var int|null 图片宽度 */
     public ?int $imageWidth = null;
@@ -73,11 +81,14 @@ class FileInfo extends BaseObject
         $data = [
             'path'           => $this->path,
             'originalName'   => $this->originalName,
+            'fileName'       => $this->fileName,
             'extension'      => $this->extension,
             'mimeType'       => $this->mimeType,
             'size'           => $this->size,
             'sha256'         => $this->sha256,
             'magicBytes'     => $this->magicBytes,
+            'url'            => $this->url,
+            'storagePath'    => $this->storagePath,
         ];
 
         if ($this->isImage()) {

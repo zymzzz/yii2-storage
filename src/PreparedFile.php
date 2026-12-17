@@ -59,6 +59,12 @@ class PreparedFile
         try {
             $this->uploadedUrl = $this->driver->put($this->tempPath, $this->remotePath);
             $this->isCommitted = true;
+
+            // 回填生成的文件名、存储路径和完整访问 URL
+            $this->fileInfo->fileName = basename($this->remotePath);
+            $this->fileInfo->storagePath = $this->remotePath;
+            $this->fileInfo->url = $this->driver->getUrl($this->remotePath);
+
             return $this->fileInfo;
         } finally {
             $this->cleanupTemp();

@@ -8,57 +8,100 @@ use zhangzhangzui\yii2storage\exceptions\DownloadException;
 
 /**
  * 腾讯云 COS（对象存储）驱动。
- * 使用 HMAC-SHA1 签名方式调用 REST API v5。
+ *
+ * 纯 HTTP 实现，使用 HMAC-SHA1 签名调用 COS REST API v5，
+ * 不依赖 qcloud/cos-sdk-v5 官方 SDK。
  */
 class CosDriver extends AbstractDriver
 {
-    /** @var string 应用 ID */
+    /** @var string 应用 ID（用于拼接 Bucket 名称：{bucketName}-{appId}） */
     public string $appId = '';
+
+    /**
+     * 获取完整的 Bucket 名称（{bucketName}-{appId}）。
+     *
+     * @return string
+     */
+    private function getFullBucket(): string
+    {
+        return $this->appId !== ''
+            ? "{$this->bucketName}-{$this->appId}"
+            : $this->bucketName;
+    }
+
+    /**
+     * 获取 COS 默认域名。
+     *
+     * @return string
+     */
+    protected function getDefaultDomain(): string
+    {
+        return "https://{$this->getFullBucket()}.cos.{$this->region}.myqcloud.com";
+    }
 
     /**
      * 上传本地文件到 COS 存储。
      *
      * @param string $localPath 本地文件路径
-     * @param string $remotePath 远程存储路径
+     * @param string $storagePath 远程存储路径
      * @return string 上传后的文件访问 URL
      * @throws ConnectionException 上传失败时抛出
      */
-    public function put(string $localPath, string $remotePath): string
+    public function put(string $localPath, string $storagePath): string
     {
-        $remotePath = $this->normalizePath($remotePath);
-        $url = $this->buildObjectUrl($remotePath);
-
-        $headers = [
-            'Content-Type' => mime_content_type($localPath) ?: 'application/octet-stream',
-        ];
-
-        $this->signRequest('PUT', $remotePath, $headers);
+        $storagePath = $this->normalizePath($storagePath);
+        $uri = '/' . ltrim($storagePath, '/');
+        $url = $this->getDefaultDomain() . $uri;
 
         $fileContent = file_get_contents($localPath);
+        if ($fileContent === false) {
+            throw new ConnectionException("Failed to read local file: {$localPath}");
+        }
+
+        $contentType = mime_content_type($localPath) ?: 'application/octet-stream';
+
+        // 签名只用 host 头，不签 Content-Type/Content-Length
+        // yii2-httpclient 可能修改这些值导致签名不匹配
+        $signedHeaders = [
+            'host' => parse_url($url, PHP_URL_HOST),
+        ];
+
+        $authorization = $this->buildAuthorization('PUT', $uri, $signedHeaders);
+
+        $headers = [
+            'Content-Type' => $contentType,
+            'Content-Length' => (string)strlen($fileContent),
+            'host' => parse_url($url, PHP_URL_HOST),
+            'Authorization' => $authorization,
+        ];
+
         $response = $this->sendRequest('PUT', $url, $headers, null, ['rawContent' => $fileContent]);
 
         if (!$response->isOk) {
-            throw new ConnectionException("COS upload failed: HTTP {$response->statusCode}");
+            $body = $response->getContent();
+            throw new ConnectionException("COS upload failed: HTTP {$response->statusCode} — {$body}");
         }
 
-        return $this->getUrl($remotePath);
+        return $this->getUrl($storagePath);
     }
 
     /**
      * 从 COS 存储下载文件到本地。
      *
-     * @param string $remotePath 远程存储路径
+     * @param string $storagePath 远程存储路径
      * @param string $localPath 本地保存路径
      * @return bool 下载成功返回 true
-     * @throws DownloadException 下载失败时抛出
+     * @throws DownloadException 文件不存在或下载失败时抛出
      */
-    public function get(string $remotePath, string $localPath): bool
+    public function get(string $storagePath, string $localPath): bool
     {
-        $remotePath = $this->normalizePath($remotePath);
-        $url = $this->buildObjectUrl($remotePath);
+        $storagePath = $this->normalizePath($storagePath);
+        $uri = '/' . ltrim($storagePath, '/');
+        $url = $this->getDefaultDomain() . $uri;
 
         $headers = [];
-        $this->signRequest('GET', $remotePath, $headers);
+        $authorization = $this->buildAuthorization('GET', $uri, $headers);
+        $headers['Authorization'] = $authorization;
 
         $response = $this->sendRequest('GET', $url, $headers);
 
@@ -66,23 +109,25 @@ class CosDriver extends AbstractDriver
             throw new DownloadException("COS download failed: HTTP {$response->statusCode}");
         }
 
-        file_put_contents($localPath, $response->content);
+        file_put_contents($localPath, $response->getContent());
         return true;
     }
 
     /**
      * 检查远程文件是否存在。
      *
-     * @param string $remotePath 远程存储路径
-     * @return bool 文件存在返回 true，否则返回 false
+     * @param string $storagePath 远程存储路径
+     * @return bool 文件存在返回 true
      */
-    public function exists(string $remotePath): bool
+    public function exists(string $storagePath): bool
     {
-        $remotePath = $this->normalizePath($remotePath);
-        $url = $this->buildObjectUrl($remotePath);
+        $storagePath = $this->normalizePath($storagePath);
+        $uri = '/' . ltrim($storagePath, '/');
+        $url = $this->getDefaultDomain() . $uri;
 
         $headers = [];
-        $this->signRequest('HEAD', $remotePath, $headers);
+        $authorization = $this->buildAuthorization('HEAD', $uri, $headers);
+        $headers['Authorization'] = $authorization;
 
         try {
             $response = $this->sendRequest('HEAD', $url, $headers);
@@ -95,120 +140,164 @@ class CosDriver extends AbstractDriver
     /**
      * 删除远程文件。
      *
-     * @param string $remotePath 远程存储路径
+     * @param string $storagePath 远程存储路径
      * @return bool 删除成功或文件不存在返回 true
      */
-    public function delete(string $remotePath): bool
+    public function delete(string $storagePath): bool
     {
-        $remotePath = $this->normalizePath($remotePath);
-        $url = $this->buildObjectUrl($remotePath);
+        $storagePath = $this->normalizePath($storagePath);
+        $uri = '/' . ltrim($storagePath, '/');
+        $url = $this->getDefaultDomain() . $uri;
 
         $headers = [];
-        $this->signRequest('DELETE', $remotePath, $headers);
+        $authorization = $this->buildAuthorization('DELETE', $uri, $headers);
+        $headers['Authorization'] = $authorization;
 
-        $response = $this->sendRequest('DELETE', $url, $headers);
-        return $response->isOk || $response->statusCode === 404;
+        try {
+            $response = $this->sendRequest('DELETE', $url, $headers);
+            return $response->isOk || $response->statusCode === 404;
+        } catch (\Throwable $e) {
+            return false;
+        }
     }
 
     /**
      * 在 COS 存储内复制文件。
      *
-     * @param string $fromPath 源文件路径
-     * @param string $toPath 目标文件路径
+     * @param string $from 源文件路径
+     * @param string $to 目标文件路径
      * @return string 目标文件路径
-     * @throws StorageException 复制失败时抛出
+     * @throws ConnectionException 复制失败时抛出
      */
-    public function copy(string $fromPath, string $toPath): string
+    public function copy(string $from, string $to): string
     {
-        $fromPath = $this->normalizePath($fromPath);
-        $toPath = $this->normalizePath($toPath);
+        $from = $this->normalizePath($from);
+        $to = $this->normalizePath($to);
 
-        $url = $this->buildObjectUrl($toPath);
-        $copySource = $this->buildObjectUrl($fromPath);
+        $toUri = '/' . ltrim($to, '/');
+        $url = $this->getDefaultDomain() . $toUri;
+
+        // CopySource 格式：{bucket}.cos.{region}.myqcloud.com/{key}
+        $copySource = "{$this->getFullBucket()}.cos.{$this->region}.myqcloud.com/" . ltrim($from, '/');
 
         $headers = [
             'x-cos-copy-source' => $copySource,
         ];
 
-        $this->signRequest('PUT', $toPath, $headers);
+        $authorization = $this->buildAuthorization('PUT', $toUri, $headers);
+        $headers['Authorization'] = $authorization;
 
         $response = $this->sendRequest('PUT', $url, $headers);
+
         if (!$response->isOk) {
-            throw new StorageException("COS copy failed [{$response->statusCode}]: " . $response->getContent());
+            $body = $response->getContent();
+            throw new ConnectionException("COS copy failed: HTTP {$response->statusCode} — {$body}");
         }
-        return $toPath;
+
+        return $to;
     }
 
     /**
      * 获取带签名的临时访问 URL。
      *
-     * @param string $remotePath 远程存储路径
+     * @param string $storagePath 远程存储路径
      * @param int $expire 签名有效期（秒），默认 3600
      * @return string 带签名的访问 URL
      */
-    public function getSignedUrl(string $remotePath, int $expire = 3600): string
+    public function getSignedUrl(string $storagePath, int $expire = 3600): string
     {
-        $remotePath = $this->normalizePath($remotePath);
-        $url = $this->buildObjectUrl($remotePath);
+        $storagePath = $this->normalizePath($storagePath);
+        $uri = '/' . ltrim($storagePath, '/');
+        $url = $this->getDefaultDomain() . $uri;
 
-        $headers = [];
-        $this->signRequest('GET', $remotePath, $headers, $expire);
+        $now = time();
+        $qSignTime = $now . ';' . ($now + $expire);
+        $qKeyTime = $qSignTime;
 
-        // 将签名信息追加为查询参数
-        $queryParts = [];
-        foreach ($headers as $key => $value) {
-            if (str_starts_with($key, 'q-')) {
-                $queryParts[] = urlencode($key) . '=' . urlencode($value);
-            }
-        }
+        // 计算签名密钥
+        $signKey = hash_hmac('sha1', $qKeyTime, $this->secretKey);
 
-        return $url . '?' . implode('&', $queryParts);
+        // GET 请求无参数和头
+        $stringToSign = "sha1\n{$qSignTime}\n" . hash('sha1', "get\n{$uri}\n\n\n") . "\n";
+        $signature = hash_hmac('sha1', $stringToSign, $signKey);
+
+        // 构建查询参数
+        $query = http_build_query([
+            'q-sign-algorithm' => 'sha1',
+            'q-ak' => $this->secretId,
+            'q-sign-time' => $qSignTime,
+            'q-key-time' => $qKeyTime,
+            'q-header-list' => '',
+            'q-url-param-list' => '',
+            'q-signature' => $signature,
+        ]);
+
+        return $url . '?' . $query;
     }
 
     /**
      * 获取文件的公开访问 URL。
      *
-     * @param string $remotePath 远程存储路径
+     * @param string $storagePath 远程存储路径
      * @return string 文件访问 URL
      */
-    public function getUrl(string $remotePath): string
+    public function getUrl(string $storagePath): string
     {
-        $remotePath = $this->normalizePath($remotePath);
-        return $this->buildUrl($remotePath);
+        $storagePath = $this->normalizePath($storagePath);
+
+        // 如果配置了自定义域名，优先使用
+        if ($this->domain !== '') {
+            $domain = rtrim($this->domain, '/');
+            return $domain . '/' . ltrim($storagePath, '/');
+        }
+
+        return $this->getDefaultDomain() . '/' . ltrim($storagePath, '/');
     }
 
     /**
      * 列出指定前缀下的文件列表。
      *
      * @param string $prefix 路径前缀
-     * @return array 文件名列表
+     * @return array<int, array{path: string, size: int, isDir: bool}> 目录条目列表
      */
     public function listDir(string $prefix = ''): array
     {
         $prefix = $prefix !== '' ? $this->normalizePath($prefix) : '';
-        $url = $this->buildBucketUrl();
+        $url = $this->getDefaultDomain() . '/';
 
-        $params = [
-            'prefix' => $prefix,
-            'max-keys' => $maxKeys,
-        ];
-
-        $headers = [];
-        $this->signRequest('GET', '/', $headers);
+        $params = [];
+        if ($prefix !== '') {
+            $params['prefix'] = $prefix;
+        }
+        $params['max-keys'] = 1000;
 
         $queryString = http_build_query($params);
+        $uri = '/' . ($queryString !== '' ? '?' . $queryString : '');
+
+        $headers = [];
+        $authorization = $this->buildAuthorization('GET', '/', $headers);
+        $headers['Authorization'] = $authorization;
+
         $response = $this->sendRequest('GET', $url . '?' . $queryString, $headers);
 
         if (!$response->isOk) {
             return [];
         }
 
-        $xml = simplexml_load_string($response->content);
-        $files = [];
+        $xml = @simplexml_load_string($response->getContent());
+        if ($xml === false) {
+            return [];
+        }
 
-        if ($xml && isset($xml->Contents)) {
+        $files = [];
+        if (isset($xml->Contents)) {
             foreach ($xml->Contents as $content) {
-                $files[] = (string)$content->Key;
+                $key = (string)$content->Key;
+                $files[] = [
+                    'path' => $key,
+                    'size' => (int)($content->Size ?? 0),
+                    'isDir' => substr($key, -1) === '/',
+                ];
             }
         }
 
@@ -218,129 +307,97 @@ class CosDriver extends AbstractDriver
     /**
      * 获取远程文件的元数据信息。
      *
-     * @param string $remotePath 远程存储路径
-     * @return array 包含 size、lastModified、mimeType 的元数据数组
+     * @param string $storagePath 远程存储路径
+     * @return array{size: int, mimeType: string, lastModified: int, etag?: string} 文件元数据
      * @throws DownloadException 文件不存在时抛出
      */
-    public function getMetadata(string $remotePath): array
+    public function getMetadata(string $storagePath): array
     {
-        $remotePath = $this->normalizePath($remotePath);
-        $url = $this->buildObjectUrl($remotePath);
+        $storagePath = $this->normalizePath($storagePath);
+        $uri = '/' . ltrim($storagePath, '/');
+        $url = $this->getDefaultDomain() . $uri;
 
         $headers = [];
-        $this->signRequest('HEAD', $remotePath, $headers);
+        $authorization = $this->buildAuthorization('HEAD', $uri, $headers);
+        $headers['Authorization'] = $authorization;
 
         $response = $this->sendRequest('HEAD', $url, $headers);
 
         if (!$response->isOk) {
-            throw new DownloadException("File not found: {$remotePath}");
+            throw new DownloadException("File not found: {$storagePath}");
         }
 
         $responseHeaders = $response->headers;
         return [
             'size' => (int)($responseHeaders['content-length'] ?? 0),
-            'lastModified' => strtotime($responseHeaders['last-modified'] ?? 'now'),
             'mimeType' => $responseHeaders['content-type'] ?? 'application/octet-stream',
+            'lastModified' => strtotime($responseHeaders['last-modified'] ?? 'now'),
+            'etag' => $responseHeaders['etag'] ?? '',
         ];
     }
 
     /**
-     * 获取默认的 COS 访问域名。
+     * 获取驱动注册名称。
      *
-     * @return string COS Bucket 域名
+     * @return string
      */
-    protected function getDefaultDomain(): string
+    public function getDriverName(): string
     {
-        return "https://{$this->bucketName}-{$this->appId}.cos.{$this->region}.myqcloud.com";
+        return $this->name !== '' ? $this->name : 'cos';
     }
 
     /**
-     * 构建对象的完整访问 URL。
+     * 构建 COS V5 HMAC-SHA1 Authorization 头。
      *
-     * @param string $remotePath 远程存储路径
-     * @return string 对象完整 URL
-     */
-    private function buildObjectUrl(string $remotePath): string
-    {
-        return $this->getDefaultDomain() . '/' . ltrim($remotePath, '/');
-    }
-
-    /**
-     * 构建 Bucket 根路径 URL。
+     * 参考文档：https://cloud.tencent.com/document/product/436/7778
      *
-     * @return string Bucket 根路径 URL
-     */
-    private function buildBucketUrl(): string
-    {
-        return $this->getDefaultDomain() . '/';
-    }
-
-    /**
-     * 使用 COS V5 HMAC-SHA1 签名方式对请求进行签名。
-     *
-     * @param string $method HTTP 请求方法
-     * @param string $path 请求路径
-     * @param array $headers 请求头数组（引用传递，签名信息会追加到此数组）
+     * @param string $method HTTP 方法（GET/PUT/POST/DELETE/HEAD）
+     * @param string $uri 请求路径（以 / 开头，如 /test/2026-12/photo.jpg）
+     * @param array $headers 请求头（签名时需要参与的头）
      * @param int $expire 签名有效期（秒）
+     * @return string Authorization 头的值
      */
-    private function signRequest(string $method, string $path, array &$headers, int $expire = 3600): void
+    private function buildAuthorization(string $method, string $uri, array $headers, int $expire = 3600): string
     {
         $now = time();
         $qSignTime = $now . ';' . ($now + $expire);
+        $qKeyTime = $qSignTime;
 
-        // 构建规范请求
         $httpMethod = strtolower($method);
-        $httpUri = '/' . ltrim($path, '/');
-        $httpParameters = '';
-        $httpHeaders = '';
-        $signedParameters = '';
-        $signedHeaders = '';
 
-        // 对请求头排序
-        ksort($headers);
-        $headerParts = [];
-        $headerKeys = [];
+        // 1. 对参与签名的头进行排序和编码
+        $signedHeaders = [];
+        $headerList = [];
         foreach ($headers as $key => $value) {
             $lowerKey = strtolower($key);
-            $headerParts[] = urlencode($lowerKey) . '=' . urlencode($value);
-            $headerKeys[] = $lowerKey;
+            $signedHeaders[] = $lowerKey;
+            $headerList[] = urlencode($lowerKey) . '=' . urlencode($value);
         }
-        $httpHeaders = implode('&', $headerParts);
-        $signedHeaders = implode(';', $headerKeys);
+        sort($signedHeaders);
+        sort($headerList);
+        $qHeaderList = implode(';', $signedHeaders);
+        $httpHeaders = implode('&', $headerList);
 
-        // 规范请求字符串
-        $canonicalRequest = implode("\n", [
-            $httpMethod,
-            $httpUri,
-            $httpParameters,
-            $httpHeaders,
-        ]);
+        // 2. 构建规范请求字符串
+        // 格式：{method}\n{uri}\n{parameters}\n{headers}\n
+        $httpParameters = ''; // PUT 不带 query 参数到签名
+        $canonicalRequest = "{$httpMethod}\n{$uri}\n{$httpParameters}\n{$httpHeaders}\n";
 
-        // 待签名字符串
-        $sha1Hash = sha1($canonicalRequest);
-        $stringToSign = implode("\n", [
-            'sha1',
-            $qSignTime,
-            $sha1Hash,
-            '',
-        ]);
+        // 3. 生成待签名字符串
+        $sha1 = hash('sha1', $canonicalRequest);
+        $stringToSign = "sha1\n{$qSignTime}\n{$sha1}\n";
 
-        // 签名密钥
-        $signKey = hash_hmac('sha1', $qSignTime, $this->secretKey);
+        // 4. 计算签名
+        $signKey = hash_hmac('sha1', $qKeyTime, $this->secretKey);
         $signature = hash_hmac('sha1', $stringToSign, $signKey);
 
-        // 构建 Authorization 请求头
-        $auth = "q-sign-algorithm=sha1&q-ak={$this->secretId}&q-sign-time={$qSignTime}&q-key-time={$qSignTime}&q-header-list={$signedHeaders}&q-url-param-list={$signedParameters}&q-signature={$signature}";
-
-        $headers['Authorization'] = $auth;
-
-        // 同时添加到查询参数中，用于生成签名 URL
-        $headers['q-sign-algorithm'] = 'sha1';
-        $headers['q-ak'] = $this->secretId;
-        $headers['q-sign-time'] = $qSignTime;
-        $headers['q-key-time'] = $qSignTime;
-        $headers['q-header-list'] = $signedHeaders;
-        $headers['q-url-param-list'] = $signedParameters;
-        $headers['q-signature'] = $signature;
+        // 5. 组装 Authorization 头
+        return "q-sign-algorithm=sha1"
+            . "&q-ak={$this->secretId}"
+            . "&q-sign-time={$qSignTime}"
+            . "&q-key-time={$qKeyTime}"
+            . "&q-header-list={$qHeaderList}"
+            . "&q-url-param-list="
+            . "&q-signature={$signature}";
     }
 }

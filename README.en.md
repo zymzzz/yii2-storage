@@ -10,6 +10,7 @@ A unified file upload and storage component for Yii2.0 framework, supporting mul
 - Multi-source Upload: Web form upload, URL remote fetch, Base64 decode, local file path
 - Two-phase Upload API: `prepare()` for validation + `commit()` for submission, with failover support
 - SHA256 File Deduplication: Single hash computation, reuse existing files to avoid duplicate uploads
+- Business Path Prefix: Specify prefix per upload call (e.g. `avatar`, `business/license`), store different features in separate directories
 - Security Scanning: Null byte injection, double extension attacks, PHP code injection, GIFAR attacks, magic byte mismatch detection
 - File Metadata Extraction: Dual MIME verification, image dimensions/EXIF, video duration/resolution (via ffprobe)
 - Directory Traversal Protection + 7 fine-grained exception classes for precise error handling
@@ -75,15 +76,15 @@ composer require zhangzhangzui/yii2-storage
 'components' => [
     'storage' => [
         'class'    => 'zhangzhangzui\yii2storage\Storage',
-        'default'  => 'local',       // Default driver name
-        'hashSalt' => 'your-secret-salt', // Hash salt for file deduplication
-        'maxSize'  => 52428800,      // Max file size 50MB, 0 for unlimited
-        'retryCount' => 3,          // Upload retry count
+        'default'  => 'local',              // Default driver name
+        'hashSalt' => 'your-secret-salt',   // Hash salt for file deduplication (multi-project isolation)
+        'maxSize'  => 52428800,             // Max file size 50MB, 0 for unlimited
+        'retryCount' => 3,                 // Upload retry count
         'drivers'  => [
             'local' => [
-                'class'  => 'zhangzhangzui\yii2storage\drivers\LocalDriver',
-                'path'   => '@webroot/uploads',  // Local storage path
-                'domain' => 'https://example.com/uploads', // Access domain
+                'class'    => 'zhangzhangzui\yii2storage\drivers\LocalDriver',
+                'basePath' => '@webroot/uploads',  // Local storage path
+                'domain'   => 'https://example.com/uploads', // Access domain
             ],
             'cos' => [
                 'class'      => 'zhangzhangzui\yii2storage\drivers\CosDriver',
@@ -92,7 +93,6 @@ composer require zhangzhangzui/yii2-storage
                 'region'     => 'ap-beijing',
                 'bucketName' => 'my-bucket-1250000000',
                 'domain'     => 'https://cdn.example.com',
-                'pathPrefix' => 'uploads',
             ],
             'oss' => [
                 'class'      => 'zhangzhangzui\yii2storage\drivers\OssDriver',
@@ -101,7 +101,6 @@ composer require zhangzhangzui/yii2-storage
                 'region'     => 'oss-cn-hangzhou',
                 'bucketName' => 'my-oss-bucket',
                 'domain'     => 'https://cdn-oss.example.com',
-                'pathPrefix' => 'uploads',
             ],
         ],
     ],
@@ -120,9 +119,11 @@ use yii\web\UploadedFile;
 $file = UploadedFile::getInstanceByName('avatar');
 $result = Yii::$app->storage->upload($file);
 
-echo $result->sha256;      // File hash
-echo $result->mimeType;    // MIME type
-echo $result->size;        // File size in bytes
+echo $result->sha256;        // File hash
+echo $result->mimeType;      // MIME type
+echo $result->size;          // File size in bytes
+echo $result->storagePath;   // Storage path
+echo $result->url;           // Full access URL
 ```
 
 **2. Upload to Specific Driver**
@@ -179,42 +180,65 @@ $result = $prepared->commit();
 $result = Yii::$app->storage->maxSize(10485760)->upload($file); // 10MB
 ```
 
-**7. File Operations**
+**7. Business-specific Path Prefix**
+
+```php
+// Chainable
+$result = Yii::$app->storage->prefix('avatar')->upload($file);
+// → avatar/2026-12/a1b2c3d4_xxxx.jpg
+
+$result = Yii::$app->storage->prefix('business/license')->upload($file);
+// → business/license/2026-12/a1b2c3d4_xxxx.jpg
+
+// Also via options
+$result = Yii::$app->storage->upload($file, null, ['prefix' => 'logo']);
+// → logo/2026-12/a1b2c3d4_xxxx.jpg
+
+// Chain multiple
+$result = Yii::$app->storage->prefix('avatar')->maxSize(5242880)->upload($file);
+
+// Without prefix, path starts from date directory
+$result = Yii::$app->storage->upload($file);
+// → 2026-12/a1b2c3d4_xxxx.jpg
+```
+
+> Note: If `storagePath` is manually specified, the prefix is ignored (you control the full path).
+
+**8. File Operations**
 
 ```php
 $storage = Yii::$app->storage;
 
-// Check if file exists
-$exists = $storage->exists($sha256Hash, 'cos');
+// Check if file exists (pass storagePath from upload result)
+$exists = $storage->exists($result->storagePath, 'cos');
 
 // Copy file
-$storage->copy('2026-12/abc12345/photo.jpg', '2026-12/abc12345/photo_copy.jpg', 'cos');
+$storage->copy('avatar/2026-12/abc12345/photo.jpg', 'avatar/2026-12/abc12345/photo_copy.jpg', 'cos');
 
 // Delete file
-$storage->delete('2026-12/abc12345/photo.jpg', 'cos');
+$storage->delete('avatar/2026-12/abc12345/photo.jpg', 'cos');
 
-// Get public URL
-$url = $storage->getUrl('2026-12/abc12345/photo.jpg', 'cos');
+// Get public URL (returns domain-based URL if domain is configured)
+$url = $storage->getUrl('avatar/2026-12/abc12345/photo.jpg', 'cos');
 
-// Get time-limited signed URL (for private buckets)
-$signedUrl = $storage->getSignedUrl('2026-12/abc12345/photo.jpg', 3600, 'cos');
+// Get time-limited signed URL (for private buckets, auto-expires)
+$signedUrl = $storage->getSignedUrl('avatar/2026-12/abc12345/photo.jpg', 3600, 'cos');
 ```
 
-**8. Cross-driver Migration**
+**9. Cross-driver Migration**
 
 ```php
 // Batch migrate files from COS to OSS
 $result = Yii::$app->storage->transfer('cos', 'oss', [
-    '2026-12/abc12345/photo1.jpg',
-    '2026-12/abc12345/photo2.jpg',
-    '2026-12/abc12345/photo3.jpg',
+    'avatar/2026-12/abc12345/photo1.jpg',
+    'avatar/2026-12/abc12345/photo2.jpg',
 ]);
 
 // $result['success'] => List of successfully migrated paths
 // $result['failed']  => Failed paths with error messages
 ```
 
-**9. Custom File Inspector**
+**10. Custom File Inspector**
 
 ```php
 use zhangzhangzui\yii2storage\interfaces\FileInspectorInterface;
@@ -242,14 +266,26 @@ All drivers extend `AbstractDriver` and share the following base configuration:
 | `secretKey` | string | Cloud service access secret |
 | `region` | string | Region identifier |
 | `bucketName` | string | Storage bucket name |
-| `domain` | string | CDN or public access domain |
-| `pathPrefix` | string | Storage path prefix |
+| `domain` | string | CDN or public access domain (getUrl returns URLs based on this domain) |
 
 `LocalDriver` additional parameters:
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `path` | string | Local storage root directory (supports Yii2 aliases like `@webroot`) |
+| `basePath` | string | Local storage root directory (supports Yii2 aliases like `@webroot`) |
+| `dirMode` | int | Directory creation permission mode (default: 0755) |
+| `fileMode` | int | File creation permission mode (default: 0644) |
+
+#### Storage Path Format
+
+Auto-generated storage path format: `{prefix}/{YYYY-MM}/{first 8 chars of SHA256}/{filename}.{extension}`
+
+| Scenario | prefix | Example Path |
+|----------|--------|--------------|
+| Avatar upload | `avatar` | `avatar/2026-12/a1b2c3d4/photo.jpg` |
+| Company Logo | `logo` | `logo/2026-12/a1b2c3d4/logo.png` |
+| Business License | `business/license` | `business/license/2026-12/a1b2c3d4/cert.jpg` |
+| No prefix | _(empty)_ | `2026-12/a1b2c3d4/photo.jpg` |
 
 #### Security Mechanisms
 
@@ -265,12 +301,6 @@ All drivers extend `AbstractDriver` and share the following base configuration:
 
 When malicious content is detected, a `MalwareDetectedException` is thrown and the file is not uploaded.
 
-#### Storage Path Format
-
-Auto-generated storage path format: `{YYYY-MM}/{first 8 chars of SHA256}/{filename}.{extension}`
-
-Example: `2026-12/a1b2c3d4/photo.jpg`
-
 #### Failover
 
 When calling `upload()`, if the primary driver fails (all retries exhausted), the component automatically switches to the next available driver in the configuration list, continuing until success or all drivers fail.
@@ -278,3 +308,10 @@ When calling `upload()`, if the primary driver fails (all retries exhausted), th
 ```
 Primary driver(cos) fails → Fallback driver(oss) → Fallback driver(local) → All fail → throw exception
 ```
+
+#### Contribution
+
+1. Fork this repository
+2. Create a Feat_xxx branch
+3. Commit your code
+4. Create a Pull Request

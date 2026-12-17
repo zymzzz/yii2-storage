@@ -34,9 +34,6 @@ abstract class AbstractDriver extends BaseObject implements StorageDriverInterfa
     /** @var string 公开访问 URL 的自定义域名（例如 https://cdn.example.com） */
     public string $domain = '';
 
-    /** @var string 所有存储路径的前缀 */
-    public string $pathPrefix = '';
-
     /** @var string 来自 Storage 管理器的哈希盐值（所有驱动共享） */
     public string $hashSalt = '';
 
@@ -54,14 +51,7 @@ abstract class AbstractDriver extends BaseObject implements StorageDriverInterfa
     {
         if ($this->_httpClient === null) {
             $this->_httpClient = new Client([
-                'transport' => [
-                    'class' => 'yii\httpclient\CurlTransport',
-                    'curlOptions' => [
-                        CURLOPT_CONNECTTIMEOUT => 10,
-                        CURLOPT_TIMEOUT => 60,
-                        CURLOPT_TCP_KEEPALIVE => 1,
-                    ],
-                ],
+                'transport' => 'yii\httpclient\CurlTransport',
             ]);
         }
 
@@ -113,20 +103,14 @@ abstract class AbstractDriver extends BaseObject implements StorageDriverInterfa
     }
 
     /**
-     * 规范化存储路径，添加配置的路径前缀。
+     * 规范化存储路径（仅做安全校验，不再拼接前缀）。
+     * 前缀由调用方在 Storage::prepare()/upload() 中通过 prefix 参数指定。
      * @param string $path 原始路径
-     * @return string 规范化后的完整路径
+     * @return string 规范化后的安全路径
      */
     protected function normalizePath(string $path): string
     {
-        $path = $this->validatePath($path);
-
-        if ($this->pathPrefix !== '') {
-            $prefix = rtrim($this->pathPrefix, '/');
-            return $prefix . '/' . $path;
-        }
-
-        return $path;
+        return $this->validatePath($path);
     }
 
     /**
