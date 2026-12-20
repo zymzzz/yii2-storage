@@ -18,6 +18,9 @@ use zhangzhangzui\yii2storage\interfaces\FileInspectorInterface;
  */
 class FileInfoInspector extends BaseObject implements FileInspectorInterface
 {
+    /** @var string|false|null ffprobe 路径缓存（false=已探测未找到，null=尚未探测） */
+    private static $ffprobeCache = null;
+
     /**
      * 检查本地文件，返回包含完整元数据的 FileInfo 值对象。
      *
@@ -207,16 +210,21 @@ class FileInfoInspector extends BaseObject implements FileInspectorInterface
     }
 
     /**
-     * 在系统中定位 ffprobe 可执行文件的路径。
+     * 在系统中定位 ffprobe 可执行文件的路径（结果静态缓存，只探测一次）。
      *
      * @return string|null ffprobe 的绝对路径，未找到时返回 null
      */
     private function findFfprobe(): ?string
     {
+        if (self::$ffprobeCache !== null) {
+            return self::$ffprobeCache === false ? null : self::$ffprobeCache;
+        }
+
         $paths = ['/usr/bin/ffprobe', '/usr/local/bin/ffprobe', '/opt/homebrew/bin/ffprobe'];
 
         foreach ($paths as $p) {
             if (is_executable($p)) {
+                self::$ffprobeCache = $p;
                 return $p;
             }
         }
@@ -224,9 +232,11 @@ class FileInfoInspector extends BaseObject implements FileInspectorInterface
         // 尝试通过 PATH 环境变量查找
         $which = trim((string)@shell_exec('which ffprobe 2>/dev/null'));
         if ($which !== '' && is_executable($which)) {
+            self::$ffprobeCache = $which;
             return $which;
         }
 
+        self::$ffprobeCache = false;
         return null;
     }
 }

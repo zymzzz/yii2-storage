@@ -9,11 +9,13 @@ Yii2.0 框架的统一文件上传存储组件，支持多种存储驱动，提�
 - 7 种存储驱动：本地存储、阿里云 OSS、腾讯云 COS、华为云 OBS、火山引擎 TOS、七牛云、FTP
 - 多来源上传：Web 表单上传、URL 远程抓取、Base64 解码、本地文件路径
 - 两阶段上传 API：`prepare()` 验证 + `commit()` 提交，支持故障转移
-- SHA256 文件去重：单次哈希计算，已存在文件直接复用，避免重复上传
+- SHA256 文件去重（秒传）：确定性哈希路径，同内容文件已存在时直接复用，跳过重复上传
+- URL 上传 SSRF 防护：内网/保留地址拦截、重定向逐跳校验、DNS rebinding 防护
+- 两层上传可靠性：单驱动指数退避重试 + 跨驱动故障转移
 - 业务路径前缀：调用时按场景指定 prefix（如 `avatar`、`business/license`），不同功能存不同目录
 - 安全扫描：空字节注入、双扩展名攻击、PHP 代码注入、GIFAR 攻击、魔数不匹配检测
 - 文件元数据提取：MIME 双重验证、图片尺寸/EXIF、视频时长/分辨率（通过 ffprobe）
-- 目录穿越防护 + 7 个细分异常类，错误定位精准
+- 目录穿越防护 + 8 个细分异常类，错误定位精准
 
 #### 软件架构
 
@@ -36,7 +38,8 @@ zhangzhangzui/yii2-storage/
 │   ├── inspectors/
 │   │   └── FileInfoInspector.php       # 文件检查器（MIME/哈希/元数据提取）
 │   ├── security/
-│   │   └── MalwareScanner.php          # 恶意软件启发式扫描器
+│   │   ├── MalwareScanner.php          # 恶意软件启发式扫描器
+│   │   └── UrlGuard.php                # URL 安全校验器（SSRF 防护）
 │   ├── interfaces/
 │   │   ├── StorageDriverInterface.php  # 存储驱动统一契约
 │   │   └── FileInspectorInterface.php  # 文件检查器契约
@@ -44,12 +47,17 @@ zhangzhangzui/yii2-storage/
 │       ├── StorageException.php        # 基础异常
 │       ├── UploadException.php         # 上传失败
 │       ├── DownloadException.php       # 下载失败
+│       ├── FileNotFoundException.php   # 文件不存在（继承 DownloadException，向后兼容）
 │       ├── ConnectionException.php     # 连接失败
 │       ├── PathSecurityException.php   # 路径安全（目录穿越）
 │       ├── DriverNotFoundException.php # 驱动未配置
 │       └── MalwareDetectedException.php# 恶意文件检测
 ├── tests/
-│   └── StorageTestController.php       # 测试控制器
+│   ├── bootstrap.php                   # PHPUnit 引导（最小 Yii console 应用）
+│   ├── mock/                           # 零网络 mock 驱动（成功/失败/永久失败）
+│   ├── unit/                           # 单元测试（7 个测试类）
+│   └── StorageTestController.php       # 集成冒烟控制器（需真实驱动配置）
+├── phpunit.xml
 ├── composer.json
 ├── LICENSE
 └── README.md
@@ -77,9 +85,13 @@ composer require zhangzhangzui/yii2-storage
     'storage' => [
         'class'    => 'zhangzhangzui\yii2storage\Storage',
         'default'  => 'local',              // 默认驱动名称
-        'hashSalt' => 'your-secret-salt',   // 哈希盐值（文件去重用，多项目隔离）
+        'hashSalt' => 'your-secret-salt',   // 哈希盐值（去重路径派生 + 防 URL 猜测，生产必配）
         'maxSize'  => 52428800,             // 最大文件大小 50MB，0 表示不限制
-        'retryCount' => 3,                 // 上传重试次数
+        'retryCount' => 3,                  // 单驱动上传重试次数（指数退避），耗尽后跨驱动故障转移
+        'retryBaseDelay' => 200,            // 重试退避基础延迟（毫秒）：200 → 400 → 800 ...
+        'deduplicate' => true,              // 文件去重（秒传）开关：同内容已存在时跳过上传
+        'allowedExtensions' => [],          // 扩展名白名单（如 ['jpg','png','pdf']），空 = 不限制
+        'allowPrivateNetwork' => false,     // URL 上传是否允许内网地址（SSRF 防护，生产保持 false）
         'drivers'  => [
             'local' => [
                 'class'  => 'zhangzhangzui\yii2storage\drivers\LocalDriver',
@@ -276,16 +288,23 @@ Yii::$app->storage->setInspector(new MyInspector());
 | `dirMode` | int | 目录创建权限模式（默认 0755） |
 | `fileMode` | int | 文件创建权限模式（默认 0644） |
 
-#### 存储路径格式
+#### 存储路径格式（确定性路径 + 秒传去重）
 
-自动生成的存储路径格式：`{prefix}/{YYYY-MM}/{SHA256前8位}/{文件名}.{扩展名}`
+自动生成的存储路径格式：`{prefix}/{hashKey前2位}/{hashKey}.{扩展名}`
 
-| 场景 | prefix | 示例路径 |
+`hashKey` 由文件 SHA256 与 `hashSalt` 派生（未配置 hashSalt 时即纯 SHA256，64 位十六进制），前 2 位作分片目录避免单目录条目过多。
+
+| 场景 | prefix | 示例路径（哈希截断示意） |
 |------|--------|----------|
-| 头像上传 | `avatar` | `avatar/2026-12/a1b2c3d4/photo.jpg` |
-| 公司 Logo | `logo` | `logo/2026-12/a1b2c3d4/logo.png` |
-| 营业执照 | `business/license` | `business/license/2026-12/a1b2c3d4/cert.jpg` |
-| 不指定前缀 | _(空)_ | `2026-12/a1b2c3d4/photo.jpg` |
+| 头像上传 | `avatar` | `avatar/a1/a1b2c3d4…（64位）.jpg` |
+| 营业执照 | `business/license` | `business/license/a1/a1b2c3d4…（64位）.jpg` |
+| 不指定前缀 | _(空)_ | `a1/a1b2c3d4…（64位）.jpg` |
+
+**去重（秒传）工作原理**：路径由内容哈希确定性生成——同一文件（同 hashSalt、同 prefix、同扩展名）永远得到同一路径。`prepare()` 时组件检查目标驱动上该路径是否已存在，命中则 `commit()` 直接返回已有文件的 URL，**跳过实际上传**（返回的 `FileInfo::deduplicated === true`）。
+
+> ⚠️ **安全提示**：不配置 `hashSalt` 时，存储路径可由公开的文件 SHA256 推算，攻击者可用已知内容的哈希猜测 URL、探测文件是否存在。**生产环境务必配置 hashSalt**（未配置时组件会记录警告日志）。
+>
+> 显式传入 `storagePath` 时视为「覆盖上传」语义，自动跳过去重检查；去重探测失败（如网络抖动）不会阻塞上传，按未命中处理。
 
 #### 安全机制
 
@@ -301,13 +320,47 @@ Yii::$app->storage->setInspector(new MyInspector());
 
 检测到恶意内容时抛出 `MalwareDetectedException`，文件不会被上传。
 
-#### 故障转移
+#### URL 上传的 SSRF 防护
 
-调用 `upload()` 时，如果主驱动上传失败（所有重试耗尽），组件会自动切换到配置列表中的下一个可用驱动继续尝试，直到成功或所有驱动均失败。
+`uploadFromUrl()` / URL 来源的 `prepare()` 默认启用 `UrlGuard` 校验，每一跳（含 302 重定向）都会经过：
+
+| 防护项 | 说明 |
+|--------|------|
+| 协议白名单 | 仅允许 http/https，拒绝 `file://`、`gopher://`、`dict://` 等 |
+| 内网地址拦截 | IPv4（10/8、172.16/12、192.168/16、169.254/16 含云元数据、127/8、CGNAT、组播、保留段）+ IPv6（回环、ULA、链路本地、组播、IPv4 映射） |
+| DNS rebinding 防护 | 校验通过的 IP 通过 `CURLOPT_RESOLVE` 钉住，防止校验后 DNS 记录被切换 |
+| 重定向逐跳校验 | 手动跟随重定向，每一跳重新校验，阻断「公网 → 内网」跳转链 |
+| TLS 验证 | 开启 `SSL_VERIFYPEER`/`VERIFYHOST`，防中间人篡改下载内容 |
+
+完全可信的内网环境可设 `'allowPrivateNetwork' => true` 放行内网地址（默认禁止）。
+
+#### 上传可靠性：重试 + 故障转移
+
+两层兜底，互不冲突：
+
+1. **单驱动重试**：`put()` 失败后按 `retryCount`（默认 3）指数退避重试（`retryBaseDelay` 200ms → 400ms → 800ms），仅对瞬时异常（UploadException/ConnectionException）生效；
+2. **跨驱动故障转移**：重试耗尽后，`upload()` 自动切换到配置列表中的下一个可用驱动：
 
 ```
-主驱动(cos) 失败 → 备用驱动(oss) → 备用驱动(local) → 全部失败则抛出异常
+主驱动(cos) 失败×重试耗尽 → 备用驱动(oss) → 备用驱动(local) → 全部失败则抛出异常
 ```
+
+`PathSecurityException`、`MalwareDetectedException` 等确定性失败**不重试、不转移**，直接抛出。
+
+#### 注意事项
+
+- **服务器时钟**：COS/OSS/OBS/TOS 等驱动的签名基于本地时间（`time()`），云厂商通常拒绝时间偏差超过 15 分钟的请求。生产服务器请确保启用 NTP 时钟同步（`timedatectl` / `chrony` / `ntpd`）。
+- **临时目录**：组件临时目录以 0700 权限创建（仅属主可读写），避免多用户服务器上其他用户读取上传中的敏感文件。
+- **调试输出**：所有驱动的 `__debugInfo()` 已屏蔽 `secretId`/`secretKey`/FTP 密码，`var_dump()`/日志序列化不会泄漏凭据。
+
+#### 测试
+
+```bash
+composer install
+vendor/bin/phpunit          # 单元测试：零网络、零真实云 API，全部使用 mock 驱动
+```
+
+单元测试覆盖 SSRF 拦截、恶意扫描、路径安全、去重秒传、重试退避、故障转移、两阶段 API 等核心行为；`tests/StorageTestController.php` 为需真实驱动配置的集成冒烟入口。
 
 #### 参与贡献
 
@@ -315,3 +368,7 @@ Yii::$app->storage->setInspector(new MyInspector());
 2. 新建 Feat_xxx 分支
 3. 提交代码
 4. 新建 Pull Request
+
+## License
+
+BSD 3-Clause License. See [LICENSE](LICENSE).

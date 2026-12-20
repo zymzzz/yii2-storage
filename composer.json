@@ -1,6 +1,6 @@
 {
     "name": "zhangzhangzui/yii2-storage",
-    "description": "Yii2 unified file storage component - supports Local, Aliyun OSS, Tencent COS, Huawei OBS, Volcano TOS, Qiniu, FTP drivers",
+    "description": "Yii2.0 框架的统一文件上传存储组件，支持多种存储驱动，提供安全扫描、文件去重、两阶段上传等企业级能力。",
     "type": "yii2-extension",
     "license": "BSD-3-Clause",
     "keywords": ["yii2", "storage", "file", "upload", "oss", "cos", "obs", "tos", "qiniu", "ftp"],
@@ -28,6 +28,19 @@
     "autoload": {
         "psr-4": {
             "zhangzhangzui\\yii2storage\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "zhangzhangzui\\yii2storage\\tests\\": "tests/"
+        }
+    },
+    "require-dev": {
+        "phpunit/phpunit": "^9.6"
+    },
+    "config": {
+        "allow-plugins": {
+            "yiisoft/yii2-composer": true
         }
     },
     "extra": {

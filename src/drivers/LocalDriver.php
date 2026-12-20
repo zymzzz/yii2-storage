@@ -3,8 +3,9 @@
 namespace zhangzhangzui\yii2storage\drivers;
 
 use zhangzhangzui\yii2storage\AbstractDriver;
-use zhangzhangzui\yii2storage\exceptions\DownloadException;
+use zhangzhangzui\yii2storage\exceptions\FileNotFoundException;
 use zhangzhangzui\yii2storage\exceptions\PathSecurityException;
+use zhangzhangzui\yii2storage\exceptions\StorageException;
 use zhangzhangzui\yii2storage\exceptions\UploadException;
 
 /**
@@ -23,6 +24,9 @@ class LocalDriver extends AbstractDriver
     /** @var int 文件创建权限模式 */
     public int $fileMode = 0644;
 
+    /** @var int listDir() 单次返回的最大文件数（防止大目录无限遍历） */
+    public int $maxKeys = 1000;
+
     /**
      * 初始化驱动
      *
@@ -36,12 +40,17 @@ class LocalDriver extends AbstractDriver
             throw new \InvalidArgumentException('LocalDriver requires basePath configuration');
         }
 
+        // 支持 Yii 路径别名（如 @webroot/uploads、@runtime/uploads）
+        if (strpos($this->basePath, '@') === 0) {
+            $this->basePath = \Yii::getAlias($this->basePath);
+        }
+
         // 移除路径末尾的目录分隔符
         $this->basePath = rtrim($this->basePath, DIRECTORY_SEPARATOR);
 
-        // 如果存储根目录不存在则自动创建
-        if (!is_dir($this->basePath)) {
-            @mkdir($this->basePath, $this->dirMode, true);
+        // 如果存储根目录不存在则自动创建（失败时显式报错，不再静默）
+        if (!is_dir($this->basePath) && !@mkdir($this->basePath, $this->dirMode, true) && !is_dir($this->basePath)) {
+            throw new \RuntimeException("Failed to create storage base path: {$this->basePath}");
         }
     }
 
@@ -60,10 +69,10 @@ class LocalDriver extends AbstractDriver
         $remotePath = $this->normalizePath($remotePath);
         $fullPath = $this->getFullPath($remotePath);
 
-        // 确保父目录存在
+        // 确保父目录存在（失败时显式报错，不再静默）
         $dir = dirname($fullPath);
-        if (!is_dir($dir)) {
-            @mkdir($dir, $this->dirMode, true);
+        if (!is_dir($dir) && !@mkdir($dir, $this->dirMode, true) && !is_dir($dir)) {
+            throw new UploadException("Failed to create directory: {$dir}");
         }
 
         if (!copy($localPath, $fullPath)) {
@@ -83,7 +92,7 @@ class LocalDriver extends AbstractDriver
      * @param string $remotePath 存储中的文件路径
      * @param string $localPath 下载目标本地路径
      * @return bool 下载是否成功
-     * @throws DownloadException 当文件不存在时抛出
+     * @throws FileNotFoundException 当文件不存在时抛出
      */
     public function get(string $remotePath, string $localPath): bool
     {
@@ -91,7 +100,7 @@ class LocalDriver extends AbstractDriver
         $fullPath = $this->getFullPath($remotePath);
 
         if (!is_file($fullPath)) {
-            throw new DownloadException("File not found: {$remotePath}");
+            throw new FileNotFoundException("File not found: {$remotePath}");
         }
 
         return copy($fullPath, $localPath);
@@ -135,7 +144,7 @@ class LocalDriver extends AbstractDriver
      * @param string $from 源文件路径
      * @param string $to 目标文件路径
      * @return string 目标路径
-     * @throws DownloadException 当源文件不存在时抛出
+     * @throws FileNotFoundException 当源文件不存在时抛出
      * @throws StorageException 当复制操作失败时抛出
      */
     public function copy(string $from, string $to): string
@@ -147,13 +156,13 @@ class LocalDriver extends AbstractDriver
         $toFull = $this->getFullPath($toPath);
 
         if (!is_file($fromFull)) {
-            throw new DownloadException("Source file not found: {$fromPath}");
+            throw new FileNotFoundException("Source file not found: {$fromPath}");
         }
 
-        // 确保目标目录存在
+        // 确保目标目录存在（失败时显式报错，不再静默）
         $toDir = dirname($toFull);
-        if (!is_dir($toDir)) {
-            @mkdir($toDir, $this->dirMode, true);
+        if (!is_dir($toDir) && !@mkdir($toDir, $this->dirMode, true) && !is_dir($toDir)) {
+            throw new StorageException("Failed to create directory: {$toDir}");
         }
 
         if (!copy($fromFull, $toFull)) {
@@ -215,7 +224,7 @@ class LocalDriver extends AbstractDriver
         );
 
         foreach ($iterator as $file) {
-            if (count($files) >= $maxKeys) {
+            if (count($files) >= $this->maxKeys) {
                 break;
             }
 
@@ -235,7 +244,7 @@ class LocalDriver extends AbstractDriver
      *
      * @param string $remotePath 存储中的文件路径
      * @return array 包含 size、lastModified、mimeType 的元数据数组
-     * @throws DownloadException 当文件不存在时抛出
+     * @throws FileNotFoundException 当文件不存在时抛出
      */
     public function getMetadata(string $remotePath): array
     {
@@ -243,7 +252,7 @@ class LocalDriver extends AbstractDriver
         $fullPath = $this->getFullPath($remotePath);
 
         if (!is_file($fullPath)) {
-            throw new DownloadException("File not found: {$remotePath}");
+            throw new FileNotFoundException("File not found: {$remotePath}");
         }
 
         return [
@@ -280,16 +289,23 @@ class LocalDriver extends AbstractDriver
 
         // 解析为绝对路径并检测目录穿越
         $realBase = realpath($this->basePath);
-        $realFull = realpath(dirname($fullPath));
-
         if ($realBase === false) {
-            return $fullPath; // 基础目录尚不存在
+            return $fullPath; // 基础目录尚不存在（init 已尝试创建）
         }
 
-        // 如果文件已存在，验证其是否在 basePath 范围内
+        // 边界比较必须带分隔符，防止 /uploads_evil 被误判为 /uploads 的子路径
+        $basePrefix = $realBase . DIRECTORY_SEPARATOR;
+
         if (file_exists($fullPath)) {
+            // 文件已存在：验证真实路径在 basePath 范围内（防符号链接逃逸）
             $realFull = realpath($fullPath);
-            if ($realFull === false || strpos($realFull, $realBase) !== 0) {
+            if ($realFull === false || strpos($realFull, $basePrefix) !== 0) {
+                throw new PathSecurityException('Path escapes storage root: ' . $remotePath);
+            }
+        } else {
+            // 文件不存在：验证其父目录在 basePath 范围内
+            $realParent = realpath(dirname($fullPath));
+            if ($realParent !== false && $realParent !== $realBase && strpos($realParent, $basePrefix) !== 0) {
                 throw new PathSecurityException('Path escapes storage root: ' . $remotePath);
             }
         }

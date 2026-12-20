@@ -158,46 +158,33 @@ class QiniuDriver extends AbstractDriver
         $token = $this->generateUploadToken();
         $uploadUrl = "https://{$this->uploadDomain}";
 
-        // 七牛表单上传：multipart/form-data，包含 token、key、file
-        $headers = [];
-        $data = [
-            'token' => $token,
-            'key'   => $objectKey,
-        ];
-
-        // 直接使用 curl 进行 multipart 上传
-        $ch = curl_init();
-        $postData = [
-            'token' => $token,
-            'key'   => $objectKey,
-            'file'  => new \CURLFile($localPath),
-        ];
-
-        curl_setopt_array($ch, [
-            CURLOPT_URL            => $uploadUrl,
-            CURLOPT_POST           => true,
-            CURLOPT_POSTFIELDS     => $postData,
-            CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_TIMEOUT        => 60,
-            CURLOPT_CONNECTTIMEOUT => 10,
-        ]);
-
-        $responseBody = curl_exec($ch);
-        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $curlError = curl_error($ch);
-        curl_close($ch);
-
-        if ($responseBody === false) {
-            throw new UploadException("Qiniu upload failed: cURL error - {$curlError}");
+        $content = @file_get_contents($localPath);
+        if ($content === false) {
+            throw new UploadException("Failed to read source file: {$localPath}");
         }
 
-        if ($httpCode !== 200) {
+        // 七牛表单上传：multipart/form-data（token、key、file），经统一 HTTP 层发送
+        //（与其他驱动一致：可统一超时/日志/mock，不再裸用 curl）
+        $response = $this->sendRequest('POST', $uploadUrl, [], null, [
+            'multipart' => [
+                'token' => ['content' => $token],
+                'key'   => ['content' => $objectKey],
+                'file'  => [
+                    'fileName' => basename($objectKey),
+                    'content'  => $content,
+                ],
+            ],
+            'timeout' => 60,
+            'connectTimeout' => 10,
+        ]);
+
+        if (!$response->isOk) {
             throw new UploadException(
-                "Qiniu upload failed [{$httpCode}]: {$responseBody}"
+                "Qiniu upload failed [{$response->statusCode}]: " . $response->getContent()
             );
         }
 
-        return $storagePath;
+        return $this->getUrl($objectKey);
     }
 
     /**
@@ -210,38 +197,40 @@ class QiniuDriver extends AbstractDriver
     public function get(string $storagePath, string $localPath): bool
     {
         $objectKey = $this->normalizePath($storagePath);
-        $url = $this->getUrl($objectKey);
 
         // 使用签名 URL 进行下载
         $signedUrl = $this->getSignedUrl($objectKey);
 
-        $ch = curl_init();
-        curl_setopt_array($ch, [
-            CURLOPT_URL            => $signedUrl,
-            CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_FOLLOWLOCATION => true,
-            CURLOPT_TIMEOUT        => 60,
-            CURLOPT_CONNECTTIMEOUT => 10,
-        ]);
-
-        $responseBody = curl_exec($ch);
-        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $curlError = curl_error($ch);
-        curl_close($ch);
-
-        if ($responseBody === false) {
-            throw new StorageException("Qiniu download failed: cURL error - {$curlError}");
-        }
-
-        if ($httpCode !== 200) {
-            throw new StorageException("Qiniu download failed [{$httpCode}]: {$responseBody}");
-        }
-
         $dir = dirname($localPath);
-        if (!is_dir($dir)) {
-            @mkdir($dir, 0755, true);
+        if (!is_dir($dir) && !@mkdir($dir, 0755, true) && !is_dir($dir)) {
+            throw new StorageException("Failed to create directory: {$dir}");
         }
-        file_put_contents($localPath, $responseBody);
+
+        // 流式下载到文件句柄，大文件不再整包读入内存
+        $fh = fopen($localPath, 'wb');
+        if ($fh === false) {
+            throw new StorageException("Failed to open local file for writing: {$localPath}");
+        }
+
+        try {
+            $response = $this->sendRequest('GET', $signedUrl, [], null, [
+                'outputFile' => $fh,
+                'timeout' => 60,
+                'connectTimeout' => 10,
+                'followLocation' => true,
+                'maxRedirects' => 5,
+            ]);
+        } catch (\Throwable $e) {
+            fclose($fh);
+            @unlink($localPath);
+            throw $e;
+        }
+        fclose($fh);
+
+        if (!$response->isOk) {
+            @unlink($localPath);
+            throw new StorageException("Qiniu download failed [{$response->statusCode}]");
+        }
 
         return true;
     }
@@ -336,7 +325,7 @@ class QiniuDriver extends AbstractDriver
         $deadline = time() + $expire;
 
         // 追加 e= 参数用于签名 URL
-        $separator = str_contains($baseUrl, '?') ? '&' : '?';
+        $separator = strpos($baseUrl, '?') !== false ? '&' : '?';
         $urlWithDeadline = $baseUrl . $separator . 'e=' . $deadline;
 
         // 签名 = HMAC-SHA1(SecretKey, URL)

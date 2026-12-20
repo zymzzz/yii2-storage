@@ -68,6 +68,23 @@ abstract class AbstractDriver extends BaseObject implements StorageDriverInterfa
     }
 
     /**
+     * var_dump/print_r 时屏蔽敏感凭据，防止密钥泄漏到调试输出或日志。
+     * 子类如有额外敏感字段（如 FTP 密码）应覆写并先调 parent。
+     * @return array
+     */
+    public function __debugInfo(): array
+    {
+        $vars = get_object_vars($this);
+        foreach (['secretId', 'secretKey'] as $field) {
+            if (isset($vars[$field]) && $vars[$field] !== '') {
+                $vars[$field] = '******';
+            }
+        }
+        unset($vars['_httpClient']);
+        return $vars;
+    }
+
+    /**
      * 验证存储路径，防止目录遍历攻击。
      *
      * @param string $path 待验证的路径
@@ -77,7 +94,7 @@ abstract class AbstractDriver extends BaseObject implements StorageDriverInterfa
     protected function validatePath(string $path): string
     {
         // 检查空字节注入
-        if (str_contains($path, "\0")) {
+        if (strpos($path, "\0") !== false) {
             throw new PathSecurityException('Path contains null byte');
         }
 
@@ -88,7 +105,7 @@ abstract class AbstractDriver extends BaseObject implements StorageDriverInterfa
         $path = preg_replace('#/+#', '/', $path);
 
         // 检查目录遍历
-        if (str_contains($path, '..')) {
+        if (strpos($path, '..') !== false) {
             throw new PathSecurityException('Path contains directory traversal: ' . $path);
         }
 
@@ -158,7 +175,12 @@ abstract class AbstractDriver extends BaseObject implements StorageDriverInterfa
      * @param string $url 请求 URL
      * @param array $headers 请求头
      * @param mixed $data 请求数据
-     * @param array $options 额外选项（如 rawContent）
+     * @param array $options 额外选项：
+     *   - rawContent: string —— 原始请求体（二进制 PUT 上传）
+     *   - multipart: array —— multipart/form-data 内容，格式
+     *     ['field' => ['content' => '...'], 'file' => ['fileName' => 'a.jpg', 'content' => '...']]
+     *   - outputFile: resource —— 响应体直接流式写入该文件句柄（大文件下载防内存爆）
+     *   - 其余键透传 cURL（timeout/connectTimeout/followLocation 等）
      * @return \yii\httpclient\Response
      * @throws ConnectionException
      */
@@ -166,7 +188,7 @@ abstract class AbstractDriver extends BaseObject implements StorageDriverInterfa
         string $method,
         string $url,
         array $headers = [],
-        mixed $data = null,
+        $data = null,
         array $options = []
     ): \yii\httpclient\Response {
         $request = $this->getHttpClient()->createRequest()
@@ -180,6 +202,24 @@ abstract class AbstractDriver extends BaseObject implements StorageDriverInterfa
 
         if (isset($options['rawContent'])) {
             $request->setContent($options['rawContent']);
+            unset($options['rawContent']);
+        }
+
+        // multipart/form-data：content 为数组时 Request::prepare() 自动构造 boundary
+        if (isset($options['multipart'])) {
+            $request->setContent($options['multipart']);
+            unset($options['multipart']);
+        }
+
+        // 响应流式写入文件句柄
+        if (isset($options['outputFile'])) {
+            $request->setOutputFile($options['outputFile']);
+            unset($options['outputFile']);
+        }
+
+        // 剩余选项透传 cURL（CurlTransport::composeCurlOptions 映射为 CURLOPT_* 常量）
+        if (!empty($options)) {
+            $request->setOptions($options);
         }
 
         try {

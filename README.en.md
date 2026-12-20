@@ -9,7 +9,9 @@ A unified file upload and storage component for Yii2.0 framework, supporting mul
 - 7 Storage Drivers: Local, Aliyun OSS, Tencent COS, Huawei OBS, Volcano TOS, Qiniu, FTP
 - Multi-source Upload: Web form upload, URL remote fetch, Base64 decode, local file path
 - Two-phase Upload API: `prepare()` for validation + `commit()` for submission, with failover support
-- SHA256 File Deduplication: Single hash computation, reuse existing files to avoid duplicate uploads
+- SHA256 File Deduplication (instant upload): deterministic hash-based paths, reuse existing files to skip duplicate uploads
+- SSRF Protection for URL uploads: private/reserved address blocking, per-hop redirect validation, DNS rebinding prevention
+- Two-layer upload reliability: per-driver retry with exponential backoff + cross-driver failover
 - Business Path Prefix: Specify prefix per upload call (e.g. `avatar`, `business/license`), store different features in separate directories
 - Security Scanning: Null byte injection, double extension attacks, PHP code injection, GIFAR attacks, magic byte mismatch detection
 - File Metadata Extraction: Dual MIME verification, image dimensions/EXIF, video duration/resolution (via ffprobe)
@@ -77,9 +79,13 @@ composer require zhangzhangzui/yii2-storage
     'storage' => [
         'class'    => 'zhangzhangzui\yii2storage\Storage',
         'default'  => 'local',              // Default driver name
-        'hashSalt' => 'your-secret-salt',   // Hash salt for file deduplication (multi-project isolation)
+        'hashSalt' => 'your-secret-salt',   // Hash salt (dedup path derivation + URL guessing prevention, required in production)
         'maxSize'  => 52428800,             // Max file size 50MB, 0 for unlimited
-        'retryCount' => 3,                 // Upload retry count
+        'retryCount' => 3,                  // Per-driver upload retries (exponential backoff), then cross-driver failover
+        'retryBaseDelay' => 200,            // Retry backoff base delay (ms): 200 → 400 → 800 ...
+        'deduplicate' => true,              // File dedup (instant upload): skip upload when same content exists
+        'allowedExtensions' => [],          // Extension whitelist (e.g. ['jpg','png','pdf']), empty = unrestricted
+        'allowPrivateNetwork' => false,     // Allow private addresses for URL uploads (SSRF guard, keep false in production)
         'drivers'  => [
             'local' => [
                 'class'    => 'zhangzhangzui\yii2storage\drivers\LocalDriver',
@@ -276,16 +282,23 @@ All drivers extend `AbstractDriver` and share the following base configuration:
 | `dirMode` | int | Directory creation permission mode (default: 0755) |
 | `fileMode` | int | File creation permission mode (default: 0644) |
 
-#### Storage Path Format
+#### Storage Path Format (deterministic paths + instant-upload dedup)
 
-Auto-generated storage path format: `{prefix}/{YYYY-MM}/{first 8 chars of SHA256}/{filename}.{extension}`
+Auto-generated storage path format: `{prefix}/{first 2 chars of hashKey}/{hashKey}.{extension}`
 
-| Scenario | prefix | Example Path |
+`hashKey` is derived from the file SHA256 combined with `hashSalt` (plain SHA256, 64 hex chars, when no salt is configured). The first 2 characters act as a shard directory to avoid huge flat directories.
+
+| Scenario | prefix | Example Path (hash truncated) |
 |----------|--------|--------------|
-| Avatar upload | `avatar` | `avatar/2026-12/a1b2c3d4/photo.jpg` |
-| Company Logo | `logo` | `logo/2026-12/a1b2c3d4/logo.png` |
-| Business License | `business/license` | `business/license/2026-12/a1b2c3d4/cert.jpg` |
-| No prefix | _(empty)_ | `2026-12/a1b2c3d4/photo.jpg` |
+| Avatar upload | `avatar` | `avatar/a1/a1b2c3d4…(64 chars).jpg` |
+| Business License | `business/license` | `business/license/a1/a1b2c3d4…(64 chars).jpg` |
+| No prefix | _(empty)_ | `a1/a1b2c3d4…(64 chars).jpg` |
+
+**How dedup works**: paths are deterministic — the same content (same hashSalt, prefix, extension) always maps to the same path. `prepare()` checks whether that path already exists on the target driver; on a hit, `commit()` returns the existing file's URL and **skips the actual upload** (`FileInfo::deduplicated === true`).
+
+> ⚠️ **Security note**: without `hashSalt`, storage paths can be computed from publicly known SHA256 digests, letting attackers guess URLs and probe file existence. **Always configure hashSalt in production** (the component logs a warning otherwise).
+>
+> Passing an explicit `storagePath` means "overwrite upload" semantics and skips the dedup check. A failed dedup probe (e.g. network hiccup) never blocks the upload — it is treated as a miss.
 
 #### Security Mechanisms
 
@@ -315,3 +328,7 @@ Primary driver(cos) fails → Fallback driver(oss) → Fallback driver(local) �
 2. Create a Feat_xxx branch
 3. Commit your code
 4. Create a Pull Request
+
+## License
+
+BSD 3-Clause License. See [LICENSE](LICENSE).

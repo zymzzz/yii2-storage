@@ -102,7 +102,7 @@ class ObsDriver extends AbstractDriver
         $obsHeaders = [];
         foreach ($headers as $k => $v) {
             $kLower = strtolower($k);
-            if (str_starts_with($kLower, 'x-obs-')) {
+            if (strpos($kLower, 'x-obs-') === 0) {
                 $obsHeaders[$kLower] = trim($v);
             }
         }

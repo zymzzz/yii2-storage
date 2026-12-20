@@ -6,6 +6,7 @@ use Yii;
 use yii\base\Component;
 use yii\base\InvalidConfigException;
 use yii\web\UploadedFile;
+use zhangzhangzui\yii2storage\exceptions\ConnectionException;
 use zhangzhangzui\yii2storage\exceptions\DriverNotFoundException;
 use zhangzhangzui\yii2storage\exceptions\MalwareDetectedException;
 use zhangzhangzui\yii2storage\exceptions\StorageException;
@@ -14,6 +15,7 @@ use zhangzhangzui\yii2storage\inspectors\FileInfoInspector;
 use zhangzhangzui\yii2storage\interfaces\FileInspectorInterface;
 use zhangzhangzui\yii2storage\interfaces\StorageDriverInterface;
 use zhangzhangzui\yii2storage\security\MalwareScanner;
+use zhangzhangzui\yii2storage\security\UrlGuard;
 
 /**
  * Yii2 统一文件存储管理器。
@@ -40,7 +42,7 @@ use zhangzhangzui\yii2storage\security\MalwareScanner;
  *         ],
  *         'local' => [
  *             'class' => 'zhangzhangzui\yii2storage\drivers\LocalDriver',
- *             'path'  => '@webroot/uploads',
+ *             'basePath' => '@webroot/uploads',
  *             'domain' => 'https://example.com/uploads',
  *         ],
  *     ],
@@ -67,8 +69,23 @@ class Storage extends Component
     /** @var string 下载/base64解码用的临时目录 */
     public string $tempDir = '';
 
-    /** @var int 每个驱动的默认上传重试次数 */
+    /** @var int 上传失败后的重试次数（不含首次，指数退避）；总尝试次数 = retryCount + 1，耗尽后触发跨驱动故障转移 */
     public int $retryCount = 3;
+
+    /** @var int 重试指数退避基础延迟（毫秒）：依次等待 base*1、base*2、base*4 ... */
+    public int $retryBaseDelay = 200;
+
+    /** @var bool 是否启用文件去重（秒传）：同内容文件在目标驱动已存在时直接复用，跳过实际上传 */
+    public bool $deduplicate = true;
+
+    /** @var array 扩展名白名单（如 ['jpg','png','pdf']）；空数组 = 不限制，仅靠 MalwareScanner 黑名单扫描 */
+    public array $allowedExtensions = [];
+
+    /** @var bool 是否允许 URL 上传访问内网地址（SSRF 防护开关，默认禁止；仅在完全可信内网环境开启） */
+    public bool $allowPrivateNetwork = false;
+
+    /** @var UrlGuard|null URL 安全校验器（懒加载） */
+    private ?UrlGuard $_urlGuard = null;
 
     /** @var FileInspectorInterface|null 自定义文件检查器 */
     private ?FileInspectorInterface $_inspector = null;
@@ -99,12 +116,26 @@ class Storage extends Component
 
         if ($this->tempDir === '') {
             $this->tempDir = sys_get_temp_dir() . '/yii2-storage';
+        } elseif (strpos($this->tempDir, '@') === 0) {
+            // 支持 Yii 路径别名（如 @runtime/yii2-storage）
+            $this->tempDir = \Yii::getAlias($this->tempDir);
         }
 
         if (!is_dir($this->tempDir)) {
-            if (!mkdir($this->tempDir, 0755, true) && !is_dir($this->tempDir)) {
+            if (!mkdir($this->tempDir, 0700, true) && !is_dir($this->tempDir)) {
                 throw new InvalidConfigException("Failed to create temp directory: {$this->tempDir}");
             }
+            // mkdir 权限受 umask 影响，显式收紧为 0700：
+            // 临时目录中可能短暂存放用户上传的敏感文件，不应对同机其他用户开放
+            @chmod($this->tempDir, 0700);
+        }
+
+        if ($this->deduplicate && $this->hashSalt === '') {
+            Yii::warning(
+                'Storage deduplication is enabled without hashSalt: storage paths are derived from plain SHA256, '
+                . 'which allows URL guessing for known file contents. Set a hashSalt in production.',
+                'yii2-storage'
+            );
         }
     }
 
@@ -141,6 +172,20 @@ class Storage extends Component
         }
 
         return $this->_scanner;
+    }
+
+    /**
+     * 获取 URL 安全校验器（懒加载，SSRF 防护）。
+     * @return UrlGuard
+     */
+    public function getUrlGuard(): UrlGuard
+    {
+        if ($this->_urlGuard === null) {
+            $this->_urlGuard = new UrlGuard();
+            $this->_urlGuard->allowPrivateNetwork = $this->allowPrivateNetwork;
+        }
+
+        return $this->_urlGuard;
     }
 
     /**
@@ -193,7 +238,7 @@ class Storage extends Component
      * - 本地文件路径
      *
      * @param mixed  $source  文件来源
-     * @param array  $options 选项：driver（驱动名）、storagePath（存储路径）、maxSize（最大文件大小）、skipMalwareScan（跳过恶意软件扫描）
+     * @param array  $options 选项：driver（驱动名）、storagePath（存储路径，显式指定时视为覆盖上传、跳过去重）、maxSize（最大文件大小）、prefix（业务前缀）、allowedExtensions（本次调用的扩展名白名单，覆盖组件配置）、deduplicate（本次调用是否去重，覆盖组件配置）、filename（base64 来源文件名）、skipMalwareScan（跳过恶意软件扫描）
      * @return PreparedFile
      * @throws UploadException
      * @throws MalwareDetectedException
@@ -223,14 +268,22 @@ class Storage extends Component
                 $tempPath = $this->downloadToTemp($source);
                 $sourceType = 'url';
                 $originalName = basename(parse_url($source, PHP_URL_PATH) ?? 'download');
+            } elseif (
+                is_string($source)
+                // 拒绝带流包装器协议的字符串（如 file:///etc/passwd —— is_file() 会识别
+                // PHP 流包装器，否则任意本地文件可被当作上传源读取）
+                && !preg_match('#^[a-z][a-z0-9+.\-]*://#i', $source)
+                && is_file($source)
+            ) {
+                // 本地文件判定先于 base64：纯 base64 字符集命名的真实文件（如 DSC0001234）
+                // 必须按 local 处理，不能被误解码成 base64
+                $tempPath = $source;
+                $sourceType = 'local';
+                $originalName = basename($source);
             } elseif (is_string($source) && $this->isBase64($source)) {
                 $tempPath = $this->decodeBase64ToTemp($source);
                 $sourceType = 'base64';
                 $originalName = $options['filename'] ?? 'base64_' . time();
-            } elseif (is_string($source) && is_file($source)) {
-                $tempPath = $source;
-                $sourceType = 'local';
-                $originalName = basename($source);
             } else {
                 throw new UploadException('Invalid source: must be UploadedFile, URL, base64 string, or local path');
             }
@@ -254,26 +307,61 @@ class Storage extends Component
                 $fileInfo->extension = strtolower(pathinfo($originalName, PATHINFO_EXTENSION));
             }
 
-            // 第四步：恶意软件扫描（传完整原始文件名，供扩展名/双扩展名检测）
+            // 第四步：扩展名白名单校验（配置了 allowedExtensions 才生效，黑名单扫描之外的第一道闸）
+            $allowedExtensions = $options['allowedExtensions'] ?? $this->allowedExtensions;
+            if (!empty($allowedExtensions)) {
+                $ext = strtolower($fileInfo->extension);
+                $allowed = array_map('strtolower', $allowedExtensions);
+                if (!in_array($ext, $allowed, true)) {
+                    $this->cleanupTempIfNeeded($tempPath, $sourceType);
+                    throw new UploadException(sprintf(
+                        'File extension "%s" is not in the allowed list: %s',
+                        $ext,
+                        implode(', ', $allowed)
+                    ));
+                }
+            }
+
+            // 第五步：恶意软件扫描（传完整原始文件名，供扩展名/双扩展名检测）
             // scan() 检测到恶意内容时直接抛出 MalwareDetectedException，无需检查返回值
             if (!$skipMalwareScan) {
                 $this->getScanner()->scan($tempPath, $originalName);
             }
 
-            // 第五步：如果未提供存储路径，则自动生成（含业务前缀）
+            // 第六步：如果未提供存储路径，则自动生成（基于内容哈希的确定性路径，含业务前缀）
+            $autoGeneratedPath = false;
             if ($storagePath === null) {
                 $storagePath = $this->generateStoragePath($fileInfo, $prefix);
+                $autoGeneratedPath = true;
             }
 
-            // 第六步：构建 PreparedFile 对象
+            // 第七步：文件去重（秒传）—— 仅对自动生成的路径检查同内容文件是否已存在。
+            // 用户显式指定 storagePath 时视为「覆盖上传」语义，跳过去重检查。
+            $deduplicate = $options['deduplicate'] ?? $this->deduplicate;
+            $deduplicated = false;
+            if ($deduplicate && $autoGeneratedPath) {
+                try {
+                    $deduplicated = $this->driver($driverName)->exists($storagePath);
+                } catch (\Throwable $e) {
+                    // exists() 探测失败（网络抖动等）不应阻塞上传，按未命中处理
+                    Yii::warning('Storage dedup check failed: ' . $e->getMessage(), 'yii2-storage');
+                }
+            }
+
+            // 第八步：构建 PreparedFile 对象（url/base64 来源的临时文件由本组件创建并负责清理；
+            // web 上传由 PHP 管理、local 来源是用户原始文件，均不得删除）
             $prepared = new PreparedFile(
                 $tempPath,
                 $fileInfo,
                 $sourceType,
                 $this->driver($driverName),
                 $driverName,
-                $storagePath
+                $storagePath,
+                in_array($sourceType, ['url', 'base64'], true)
             );
+            $prepared->deduplicated = $deduplicated;
+            $prepared->retryCount = $this->retryCount;
+            $prepared->retryBaseDelay = $this->retryBaseDelay;
 
             return $prepared;
         } catch (MalwareDetectedException $e) {
@@ -303,8 +391,9 @@ class Storage extends Component
 
         try {
             return $prepared->commit();
-        } catch (UploadException $e) {
-            // 尝试故障转移到其他驱动
+        } catch (UploadException | ConnectionException $e) {
+            // 单驱动重试耗尽后：故障转移到其他驱动（仅瞬时异常；
+            // PathSecurity/Malware 等确定性失败直接上抛，不浪费其他驱动尝试）
             $failoverResult = $this->tryFailover($source, $options, $prepared->fileInfo);
             if ($failoverResult !== null) {
                 return $failoverResult;
@@ -439,7 +528,7 @@ class Storage extends Component
                 } else {
                     // 本地驱动：直接复制
                     $localPath = $src instanceof \zhangzhangzui\yii2storage\drivers\LocalDriver
-                        ? $src->path . '/' . $path
+                        ? $src->basePath . DIRECTORY_SEPARATOR . $path
                         : $tempFile;
                     if ($localPath !== $tempFile && is_file($localPath)) {
                         copy($localPath, $tempFile);
@@ -504,7 +593,13 @@ class Storage extends Component
             throw new UploadException('Failed to create temporary file');
         }
 
-        $this->downloadToFile($url, $tempFile);
+        try {
+            $this->downloadToFile($url, $tempFile);
+        } catch (\Throwable $e) {
+            // 下载失败（含 SSRF 拦截）时清理已创建的临时文件，避免泄漏
+            @unlink($tempFile);
+            throw $e;
+        }
 
         return $tempFile;
     }
@@ -517,34 +612,111 @@ class Storage extends Component
      */
     private function downloadToFile(string $url, string $destPath): void
     {
-        $ch = curl_init($url);
-        $fp = fopen($destPath, 'wb');
+        $maxRedirects = 5;
+        $currentUrl = $url;
+        $httpCode = 0;
+        $error = '';
 
-        if ($fp === false) {
+        for ($attempt = 0; $attempt <= $maxRedirects; $attempt++) {
+            // 逐跳 SSRF 校验；返回钉住的 IP，防止 DNS rebinding
+            $pinnedIp = $this->getUrlGuard()->validate($currentUrl);
+
+            $parts = parse_url($currentUrl);
+            $host = trim($parts['host'], '[]');
+            $scheme = strtolower($parts['scheme']);
+            $port = $parts['port'] ?? ($scheme === 'https' ? 443 : 80);
+
+            $location = '';
+            $ch = curl_init($currentUrl);
+            $fp = fopen($destPath, 'wb');
+
+            if ($fp === false) {
+                curl_close($ch);
+                throw new UploadException("Failed to open temp file for writing: {$destPath}");
+            }
+
+            curl_setopt_array($ch, [
+                CURLOPT_FILE            => $fp,
+                // 手动跟随重定向：每一跳都经过 UrlGuard 校验，阻断重定向链跳向内网
+                CURLOPT_FOLLOWLOCATION  => false,
+                CURLOPT_TIMEOUT         => 60,
+                CURLOPT_CONNECTTIMEOUT  => 10,
+                CURLOPT_SSL_VERIFYPEER  => true,
+                CURLOPT_SSL_VERIFYHOST  => 2,
+                // 钉住校验过的 IP，防止校验后 DNS 记录被切换成内网地址（DNS rebinding）
+                CURLOPT_RESOLVE         => ["{$host}:{$port}:{$pinnedIp}"],
+                CURLOPT_PROTOCOLS       => CURLPROTO_HTTP | CURLPROTO_HTTPS,
+                CURLOPT_HEADERFUNCTION  => function ($ch, $header) use (&$location) {
+                    if (stripos($header, 'location:') === 0) {
+                        $location = trim(substr($header, 9));
+                    }
+                    return strlen($header);
+                },
+            ]);
+
+            $result = curl_exec($ch);
+            $httpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            $error = curl_error($ch);
             curl_close($ch);
-            throw new UploadException("Failed to open temp file for writing: {$destPath}");
+            fclose($fp);
+
+            if ($result === false) {
+                @unlink($destPath);
+                throw new UploadException("Failed to download URL [{$httpCode}]: {$currentUrl} — {$error}");
+            }
+
+            if ($httpCode >= 300 && $httpCode < 400) {
+                if ($location === '') {
+                    @unlink($destPath);
+                    throw new UploadException("Redirect without Location header [{$httpCode}]: {$currentUrl}");
+                }
+                $currentUrl = $this->resolveUrl($location, $currentUrl);
+                continue;
+            }
+
+            if ($httpCode >= 400) {
+                @unlink($destPath);
+                throw new UploadException("Failed to download URL [{$httpCode}]: {$currentUrl} — {$error}");
+            }
+
+            return; // 2xx 下载成功
         }
 
-        curl_setopt_array($ch, [
-            CURLOPT_FILE            => $fp,
-            CURLOPT_FOLLOWLOCATION  => true,
-            CURLOPT_MAXREDIRS       => 5,
-            CURLOPT_TIMEOUT         => 60,
-            CURLOPT_CONNECTTIMEOUT  => 10,
-            CURLOPT_SSL_VERIFYPEER  => false,
-            CURLOPT_SSL_VERIFYHOST  => false,
-        ]);
+        @unlink($destPath);
+        throw new UploadException("Too many redirects (max {$maxRedirects}): {$url}");
+    }
 
-        $result = curl_exec($ch);
-        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $error = curl_error($ch);
-        curl_close($ch);
-        fclose($fp);
-
-        if ($result === false || $httpCode >= 400) {
-            @unlink($destPath);
-            throw new UploadException("Failed to download URL [{$httpCode}]: {$url} — {$error}");
+    /**
+     * 将可能为相对地址的重定向目标解析为绝对 URL。
+     *
+     * @param string $location Location 响应头的值
+     * @param string $baseUrl 当前请求的 URL
+     * @return string 绝对 URL
+     * @throws UploadException 无法解析时抛出
+     */
+    private function resolveUrl(string $location, string $baseUrl): string
+    {
+        if (preg_match('#^https?://#i', $location)) {
+            return $location;
         }
+
+        $base = parse_url($baseUrl);
+        if ($base === false || !isset($base['scheme'], $base['host'])) {
+            throw new UploadException("Cannot resolve redirect location: {$location}");
+        }
+
+        $origin = $base['scheme'] . '://' . $base['host'];
+        if (isset($base['port'])) {
+            $origin .= ':' . $base['port'];
+        }
+
+        if (strpos($location, '/') === 0) {
+            return $origin . $location; // 绝对路径
+        }
+
+        // 相对路径：基于当前 URL 所在目录解析
+        $basePath = isset($base['path']) ? preg_replace('#/[^/]*$#', '/', $base['path']) : '/';
+        return $origin . $basePath . $location;
     }
 
     /**
@@ -590,38 +762,48 @@ class Storage extends Component
     private function isBase64(string $str): bool
     {
         // data URI 格式
-        if (str_starts_with($str, 'data:')) {
+        if (strpos($str, 'data:') === 0) {
             return preg_match('#^data:[^;]+;base64,#i', $str) === 1;
         }
 
-        // 原始 base64：长度必须合理且字符有效
-        if (strlen($str) < 100) {
+        // 原始 base64：字符集有效 + 长度（去除空白后）为 4 的倍数。
+        // 门槛从 100 降到 12 以支持小文件上传；倍数校验防止把短文件名
+        //（如 DSC0001234）误判为 base64。要求标准填充（padding）。
+        if (strlen($str) < 12) {
             return false;
         }
 
-        return preg_match('#^[A-Za-z0-9+/=\r\n]+$#', $str) === 1;
+        if (preg_match('#^[A-Za-z0-9+/=\r\n]+$#', $str) !== 1) {
+            return false;
+        }
+
+        $stripped = str_replace(["\r", "\n"], '', $str);
+
+        return strlen($stripped) % 4 === 0;
     }
 
     /**
      * 根据文件信息生成存储路径。
      *
-     * 格式：{YYYY-MM}/{sha256前8位}/{原始文件名}
+     * 格式：{prefix}/{hashKey前2位}/{hashKey}.{扩展名}
+     *
+     * 确定性路径：同内容（+同 hashSalt+同前缀+同扩展名）→ 同路径，
+     * 这是文件去重（秒传）的基础。hashKey 由 SHA256 + hashSalt 派生，
+     * 不暴露原始文件名；配置 hashSalt 可防止通过公开文件哈希猜测 URL。
      *
      * @param FileInfo $fileInfo 文件信息对象
+     * @param string $prefix 业务前缀
      * @return string 生成的存储路径
      */
     private function generateStoragePath(FileInfo $fileInfo, string $prefix = ''): string
     {
-        $date = date('Y-m');
-        $hashPrefix = substr($fileInfo->sha256, 0, 8);
+        $hashKey = $this->generateHashKey($fileInfo->sha256);
         $extension = $fileInfo->extension !== '' ? '.' . $fileInfo->extension : '';
 
-        // 使用 SHA256 前16位 + 随机串生成文件名，不暴露原始文件名
-        $name = substr($fileInfo->sha256, 0, 16) . '_' . bin2hex(random_bytes(4));
+        // 前 2 位作分片目录，避免单目录条目过多
+        $path = substr($hashKey, 0, 2) . '/' . $hashKey . $extension;
 
-        $path = "{$date}/{$hashPrefix}/{$name}{$extension}";
-
-        // 拼接业务前缀（如 avatar → avatar/2026-12/...）
+        // 拼接业务前缀（如 avatar → avatar/ab/ab34...{hash}.png）
         if ($prefix !== '') {
             $path = rtrim($prefix, '/') . '/' . $path;
         }

@@ -54,6 +54,21 @@ class FtpDriver extends AbstractDriver
     }
 
     /**
+     * var_dump/print_r 时额外屏蔽 FTP 密码与连接句柄。
+     * @return array
+     */
+    public function __debugInfo(): array
+    {
+        $vars = parent::__debugInfo();
+        if (isset($vars['password']) && $vars['password'] !== '') {
+            $vars['password'] = '******';
+        }
+        // 父类作用域看不到本类私有属性，这里补充掩码
+        $vars['_connection'] = is_resource($this->_connection) ? '[ftp resource]' : null;
+        return $vars;
+    }
+
+    /**
      * 获取默认域名（FTP 不使用域名访问）。
      *
      * {@inheritdoc}

@@ -27,6 +27,9 @@ class FileInfo extends BaseObject
     /** @var string 文件魔数（magic bytes） */
     public string $magicBytes = '';
 
+    /** @var bool 是否为去重命中（秒传）：true 表示未实际上传，复用了存储中已有的同内容文件 */
+    public bool $deduplicated = false;
+
     // 上传后回填字段
     /** @var string 存储时生成的文件名（不含路径前缀） */
     public string $fileName = '';
@@ -57,7 +60,7 @@ class FileInfo extends BaseObject
      */
     public function isImage(): bool
     {
-        return str_starts_with($this->mimeType, 'image/');
+        return strpos($this->mimeType, 'image/') === 0;
     }
 
     /**
@@ -66,7 +69,7 @@ class FileInfo extends BaseObject
      */
     public function isVideo(): bool
     {
-        return str_starts_with($this->mimeType, 'video/');
+        return strpos($this->mimeType, 'video/') === 0;
     }
 
     /**
@@ -89,6 +92,7 @@ class FileInfo extends BaseObject
             'magicBytes'     => $this->magicBytes,
             'url'            => $this->url,
             'storagePath'    => $this->storagePath,
+            'deduplicated'   => $this->deduplicated,
         ];
 
         if ($this->isImage()) {

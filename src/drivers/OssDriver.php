@@ -100,7 +100,7 @@ class OssDriver extends AbstractDriver
         $ossHeaders = [];
         foreach ($headers as $k => $v) {
             $kLower = strtolower($k);
-            if (str_starts_with($kLower, 'x-oss-')) {
+            if (strpos($kLower, 'x-oss-') === 0) {
                 $ossHeaders[$kLower] = trim($v);
             }
         }

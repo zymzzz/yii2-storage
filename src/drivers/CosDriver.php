@@ -5,6 +5,7 @@ namespace zhangzhangzui\yii2storage\drivers;
 use zhangzhangzui\yii2storage\AbstractDriver;
 use zhangzhangzui\yii2storage\exceptions\ConnectionException;
 use zhangzhangzui\yii2storage\exceptions\DownloadException;
+use zhangzhangzui\yii2storage\exceptions\FileNotFoundException;
 
 /**
  * 腾讯云 COS（对象存储）驱动。
@@ -324,7 +325,7 @@ class CosDriver extends AbstractDriver
         $response = $this->sendRequest('HEAD', $url, $headers);
 
         if (!$response->isOk) {
-            throw new DownloadException("File not found: {$storagePath}");
+            throw new FileNotFoundException("File not found: {$storagePath}");
         }
 
         $responseHeaders = $response->headers;
